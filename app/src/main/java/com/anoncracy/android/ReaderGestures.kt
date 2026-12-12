@@ -1,0 +1,71 @@
+package com.anoncracy.android
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.sign
+
+// Children see movement first. A gallery, text selection or a scrolling action row
+// that owns the drag cancels this recognizer. Android's system edges remain free.
+internal fun Modifier.readerSwipe(
+    route: Any?,
+    forward: Boolean = false,
+    backward: Boolean = true,
+    onSwipe: (back: Boolean) -> Unit,
+): Modifier = composed {
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
+    val action by rememberUpdatedState(onSwipe)
+    var offset by remember(route) { mutableFloatStateOf(0f) }
+    var dragging by remember(route) { mutableStateOf(false) }
+    val resting by animateFloatAsState(offset, spring(stiffness = 550f), label = "Reader return")
+    this.pointerInput(route, direction, forward, backward) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val tracker = VelocityTracker()
+            tracker.addPosition(down.uptimeMillis, down.position)
+            val first = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+                val delta = change.position - down.position
+                val allowed = if (delta.x * direction > 0) backward else forward
+                if (allowed && abs(delta.x) > 1.6f * abs(delta.y)) change.consume()
+            } ?: return@awaitEachGesture
+            val initial = first.position - down.position
+            if (abs(initial.x) <= 1.6f * abs(initial.y)) return@awaitEachGesture
+            val polarity = sign(initial.x)
+            var delta = initial
+            var multi = false
+            val threshold = (size.width * .24f).coerceIn(64.dp.toPx(), 124.dp.toPx())
+            dragging = true
+            try {
+                val ended = horizontalDrag(first.id) { change ->
+                    if (currentEvent.changes.size > 1 || change.id != down.id) multi = true
+                    delta = change.position - down.position
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    offset = polarity * (delta.x * polarity).coerceIn(0f, threshold * 1.4f) * .48f
+                    change.consume()
+                }
+                val speed = tracker.calculateVelocity().x * polarity
+                val travel = delta.x * polarity
+                if (ended && !multi && travel > 1.5f * abs(delta.y) &&
+                    (travel >= threshold || (travel > 36.dp.toPx() && speed > 750.dp.toPx()))) {
+                    action(polarity * direction > 0)
+                }
+            } finally {
+                offset = 0f
+                dragging = false
+            }
+        }
+    }.graphicsLayer { translationX = if (dragging) offset else resting }
+}

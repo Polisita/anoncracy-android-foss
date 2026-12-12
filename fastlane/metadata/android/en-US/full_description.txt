@@ -1,0 +1,5 @@
+Read public discussions without signing in. Follow communities and switch between Home, Following and Popular with a swipe.
+
+Open a thread to read nested replies, collapse branches or jump into the discussion. Save unfinished replies on your device. On wider screens, choose between a single reading pane and a feed beside the open thread.
+
+An Anoncracy account is required to post, vote and message other members. This client connects to the hosted Anoncracy service.

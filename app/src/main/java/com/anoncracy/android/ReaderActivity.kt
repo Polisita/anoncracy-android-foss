@@ -1,0 +1,597 @@
+package com.anoncracy.android
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+class ReaderActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+        setContent {
+            MaterialTheme(
+                colorScheme =
+                    darkColorScheme(
+                        primary = Color(0xFFBBA5FF),
+                        surface = Color(0xFF16141D),
+                        background = Color(0xFF16141D),
+                    )
+            ) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    MemberReader((application as ReaderApp).reader)
+                }
+            }
+        }
+    }
+}
+
+private class FeedTimeline(val position: LazyListState) {
+    var posts by mutableStateOf(emptyList<Post>())
+    var sort: String? = null
+    var next by mutableStateOf<String?>(null)
+    var cursor by mutableStateOf<String?>(null)
+    var loaded = false
+    var lastCursor: String? = null
+}
+
+@Composable
+private fun rememberFeedTimeline(revision: Int): FeedTimeline = key(revision) {
+    val position = rememberLazyListState()
+    remember { FeedTimeline(position) }
+}
+
+@Composable
+private fun Reader(
+    api: PublicReader,
+    member: Member?,
+    controls: @Composable () -> Unit,
+    signIn: () -> Unit,
+) {
+    var selected by rememberSaveable {
+        mutableStateOf(member?.let { api.vault.get("open-post-" + it.id)?.toIntOrNull() })
+    }
+    var focusedComment by rememberSaveable { mutableStateOf<Int?>(null) }
+    var initialContext by remember { mutableStateOf<CommentContext?>(null) }
+    var pendingVisit by rememberSaveable { mutableStateOf<Int?>(null) }
+    var mode by rememberSaveable { mutableStateOf(if (member == null) "Popular" else "Home") }
+    var overlay by rememberSaveable { mutableStateOf("") }
+    var menu by remember { mutableStateOf(false) }
+    val preferences =
+        androidx.compose.ui.platform.LocalContext.current.getSharedPreferences(
+            "appearance",
+            android.content.Context.MODE_PRIVATE,
+        )
+    var sideBySide by remember { mutableStateOf(preferences.getBoolean("side-by-side", true)) }
+    var choosingLayout by rememberSaveable { mutableStateOf(false) }
+    if (choosingLayout) {
+        AlertDialog(
+            onDismissRequest = { choosingLayout = false },
+            title = { Text("Reader layout") },
+            text = {
+                Column {
+                    Text(
+                        "Side by side keeps your feed beside the discussion when the screen is wide enough."
+                    )
+                    listOf(true to "Side by side", false to "Single pane").forEach { (value, label)
+                        ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .selectable(
+                                    selected = sideBySide == value,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        sideBySide = value
+                                        preferences.edit().putBoolean("side-by-side", value).apply()
+                                        choosingLayout = false
+                                    },
+                                )
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = sideBySide == value, onClick = null)
+                            Spacer(Modifier.width(12.dp))
+                            Text(label)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { choosingLayout = false }) { Text("Close") } },
+        )
+    }
+    val links = androidx.compose.ui.platform.LocalUriHandler.current
+    val filters = LocalFilters.current
+    val votes = remember { VoteStore(api) }
+    var membershipRevision by remember { mutableIntStateOf(0) }
+    val home = rememberFeedTimeline(membershipRevision)
+    val following = rememberFeedTimeline(membershipRevision)
+    val popular = rememberFeedTimeline(0)
+    val timeline = when (mode) {
+        "Home" -> home
+        "Following" -> following
+        else -> popular
+    }
+    var attempt by remember { mutableIntStateOf(0) }
+    var loading by remember(timeline) { mutableStateOf(false) }
+    var failed by remember(timeline) { mutableStateOf(false) }
+    LaunchedEffect(timeline, timeline.cursor, attempt) {
+        val cursor = timeline.cursor
+        if (timeline.loaded && timeline.lastCursor == cursor) return@LaunchedEffect
+        loading = true
+        failed = false
+        try {
+            val page = api.feed(cursor, mode, timeline.sort, timeline.posts)
+            timeline.sort = page.sort
+            timeline.posts = (timeline.posts + page.posts).distinctBy { it.id }
+            timeline.next = page.next?.takeUnless { it == cursor }
+            timeline.lastCursor = cursor
+            timeline.loaded = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failed = true
+        } finally {
+            loading = false
+        }
+    }
+    val close = {
+        member?.let { api.vault.put("open-post-" + it.id, null) }
+        selected = null
+    }
+    BackHandler(selected != null) { close() }
+    val openPost: (Int) -> Unit = { id ->
+        focusedComment = null
+        initialContext = null
+        pendingVisit = id
+        member?.let { api.vault.put("open-post-" + it.id, id.toString()) }
+        selected = id
+        overlay = ""
+    }
+    val openComment: (Int, Int) -> Unit = { post, comment ->
+        openPost(post)
+        focusedComment = comment
+    }
+    if (overlay.isNotEmpty()) {
+        val back = {
+            overlay = if (overlay.startsWith("message-profile/") || overlay.startsWith("profile-chat/"))
+                "profile/" + overlay.substringAfter("/").substringBefore("/")
+            else if (overlay == "edit-profile" && member != null) "profile/" + member.name
+            else if (overlay.startsWith("community-search/")) "community/" + overlay.substringAfterLast("/")
+            else ""
+        }
+        BackHandler { back() }
+        val dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+        val navigable = overlay.startsWith("profile/") || overlay.startsWith("community/") ||
+            overlay in listOf("inbox", "History", "Saved", "Search", "Communities", "elections")
+        val navigation = if (navigable && dispatcher != null)
+            Modifier.readerSwipe(overlay, forward = true) { dispatcher.onBackPressed() }
+        else Modifier
+        Column(navigation.fillMaxSize().safeDrawingPadding()) {
+            TextButton(onClick = back) { Text("Back") }
+            if (overlay == "inbox" && member != null) MemberInbox(api, member, openPost) { context ->
+                openComment(context.post.id, context.comment.id)
+                initialContext = context
+            }
+            else if (overlay == "edit-profile" && member != null) EditProfile(api, member, back)
+            else if (overlay == "elections") Elections(api)
+            else if (overlay == "Moderation" && member != null) Moderation(api)
+            else if (overlay == "Create community" && member != null)
+                FoundCommunity(api, member) { overlay = "community/$it" }
+            else if (overlay == "Verify email" && member != null) VerifyEmail(api, member)
+            else if (overlay == "Support") Support(api, member)
+            else if (overlay == "Submissions" && member != null) Submissions(api, openPost)
+            else if (overlay == "History") RecentlyViewed(api, member, openPost)
+            else if (overlay == "Saved") SavedPosts(api, votes, member, signIn, openPost)
+            else if (overlay == "Search" || overlay == "Communities" || overlay.startsWith("community-search/"))
+                Discovery(
+                    api,
+                    if (overlay.startsWith("community-search/")) "Search" else overlay,
+                    member,
+                    openPost,
+                    { overlay = "community/$it" },
+                    { overlay = "profile/$it" },
+                    openComment = openComment,
+                    scopeId = overlay.substringAfter("/").substringBefore("/").toIntOrNull(),
+                    scopeName = overlay.substringAfterLast("/"),
+                )
+            else if (overlay.startsWith("community/"))
+                CommunityPage(
+                    api,
+                    overlay.substringAfter("/"),
+                    member,
+                    openPost,
+                    { overlay = "Create post/" + it },
+                    { membershipRevision++ },
+                    { id -> overlay = "community-search/$id/" + overlay.substringAfter("/") },
+                )
+            else if (overlay.startsWith("Create post") && member != null)
+                CreatePost(api, member, overlay.substringAfter("/", ""), openPost, back)
+            else if (overlay.startsWith("message-profile/") && member != null) {
+                val recipient = overlay.substringAfter("/")
+                ComposeMessage(api, member, { overlay = "profile-chat/$recipient/$it" }, back, recipient)
+            } else if (overlay.startsWith("profile-chat/") && member != null) {
+                Conversation(api, member, overlay.substringAfterLast("/").toInt(), back)
+            } else {
+                val name = overlay.removePrefix("profile/")
+                Profile(api, name, member, openPost, openComment, { overlay = "edit-profile" }) {
+                    if (member == null) signIn() else overlay = "message-profile/$name"
+                }
+            }
+        }
+        return
+    }
+    BoxWithConstraints(Modifier.safeDrawingPadding().fillMaxSize()) {
+        val fitsTwoPanes = maxWidth >= 720.dp
+        val wide = fitsTwoPanes && sideBySide
+        Row {
+            if (wide || selected == null) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Box {
+                            TextButton(onClick = { menu = true }) { Text("Menu") }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                (listOf(
+                                        "Search",
+                                        "Communities",
+                                        "History",
+                                        "Reader layout",
+                                        "Support",
+                                        "Privacy Policy",
+                                    ) +
+                                        if (member != null)
+                                            listOf(
+                                                "Saved",
+                                                "Create post",
+                                                "Submissions",
+                                                "Verify email",
+                                                "Moderation",
+                                                "Create community",
+                                            )
+                                        else emptyList())
+                                    .forEach { label ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            onClick = {
+                                                menu = false
+                                                if (label == "Reader layout") choosingLayout = true
+                                                else if (label == "Privacy Policy") links.openUri("https://anoncracy.com/privacy")
+                                                else overlay = label
+                                            },
+                                        )
+                                    }
+                            }
+                        }
+                        Text(
+                            "Anoncracy",
+                            Modifier.weight(1f).padding(16.dp),
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        controls()
+                    }
+                    if (member != null) {
+                        TabStrip(listOf("Home", "Following", "Popular"), mode) {
+                            mode = it
+                            close()
+                        }
+                    }
+                    val feeds = listOf("Home", "Following", "Popular")
+                    val index = feeds.indexOf(mode)
+                    val swipe = if (member == null) Modifier else Modifier.readerSwipe(
+                        mode, forward = index < feeds.lastIndex, backward = index > 0,
+                    ) { previous ->
+                        mode = feeds[index + if (previous) -1 else 1]
+                        close()
+                    }
+                    LazyColumn(Modifier.weight(1f).then(swipe), state = timeline.position) {
+                        items(timeline.posts.filterNot(filters::hides), key = { it.id }) { post ->
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .clickable { openPost(post.id) }
+                                    .padding(16.dp)
+                            ) {
+                                Text(
+                                    "a/" + post.community,
+                                    modifier =
+                                        Modifier.clickable {
+                                            overlay = "community/" + post.community
+                                        },
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                AuthorLink(post.author) { overlay = "profile/" + it }
+                                Text(post.title, style = MaterialTheme.typography.titleMedium)
+                                post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
+                                PostImages(api, post, previewOnly = true)
+                                if (post.body.isNotBlank())
+                                    Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            ) {
+                                Voting("posts", post.id, post.vote, votes, member, signIn)
+                                ReportAction(api, member, post, signIn)
+                                DiscussionShare(post)
+                                Bookmark(api, votes, post.id, post.bookmarked, member, signIn)
+                            }
+                            HorizontalDivider()
+                        }
+                        item {
+                            when {
+                                loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                failed ->
+                                    TextButton(onClick = { attempt++ }) {
+                                        Text("Retry loading feed")
+                                    }
+                                timeline.next != null ->
+                                    TextButton(onClick = { timeline.cursor = timeline.next }) { Text("More posts") }
+                                timeline.posts.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
+                            }
+                        }
+                    }
+                    if (member != null) {
+                        Row {
+                            TextButton(onClick = { overlay = "inbox" }) { Text("Inbox") }
+                            TextButton(onClick = { overlay = "profile/" + member.name }) {
+                                Text("My profile")
+                            }
+                            TextButton(onClick = { overlay = "elections" }) { Text("Elections") }
+                        }
+                    }
+                }
+            }
+            selected?.let { id ->
+                if (wide) VerticalDivider()
+                key(id, focusedComment) {
+                    Thread(
+                        api,
+                        member,
+                        id,
+                        Modifier.weight(if (wide) 1.25f else 1f).readerSwipe(id, forward = true) { close() },
+                        close,
+                        if (fitsTwoPanes) ({ choosingLayout = true }) else null,
+                        signIn,
+                        votes,
+                        { overlay = "profile/" + it },
+                        openPost,
+                        focusedComment,
+                        initialContext,
+                        { focusedComment = null },
+                        { comment -> focusedComment = comment },
+                        { visited ->
+                            initialContext = null
+                            if (pendingVisit == visited) {
+                                api.storeHistory(member, listOf(visited) + api.history(member))
+                                pendingVisit = null
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemberReader(api: PublicReader) {
+    var member by remember { mutableStateOf<Member?>(null) }
+    var ready by remember { mutableStateOf(false) }
+    var login by remember { mutableStateOf(false) }
+    var issue by remember { mutableStateOf("") }
+    var retry by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(retry) {
+        issue = ""
+        try {
+            if (api.jar.hasSession()) member = api.restore()
+            ready = true
+        } catch (e: HttpFailure) {
+            if (e.status == 401 || e.status == 403) {
+                api.jar.clear()
+                ready = true
+            } else issue = "Couldn’t restore session"
+        } catch (e: java.io.IOException) {
+            issue = "Couldn’t restore session"
+        }
+    }
+    if (!ready) {
+        Column(Modifier.safeDrawingPadding().padding(16.dp)) {
+            if (issue.isEmpty()) LinearProgressIndicator()
+            else TextButton(onClick = { retry++ }) { Text("Retry restoring session") }
+        }
+        return
+    }
+    val verified = member?.takeIf { it.verifiedSession }
+    val filters = remember(verified?.id) { MemberFilters(api) }
+    LaunchedEffect(filters) {
+        if (verified != null) {
+            try {
+                filters.refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                issue = "Couldn’t refresh blocked accounts."
+            }
+        }
+    }
+    CompositionLocalProvider(LocalFilters provides filters) {
+        key(verified?.id) {
+            Reader(
+                api,
+                verified,
+                controls = {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            if (verified == null) login = true
+                            else
+                                scope.launch {
+                                    busy = true
+                                    try {
+                                        api.logout()
+                                        member = null
+                                    } catch (e: java.io.IOException) {
+                                        issue = "Couldn’t sign out. Try again."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                        },
+                    ) {
+                        Text(if (verified == null) "Sign in" else "Sign out")
+                    }
+                },
+                signIn = { login = true },
+            )
+        }
+    }
+    if (issue.isNotBlank())
+        AlertDialog(
+            onDismissRequest = { issue = "" },
+            text = { Text(issue) },
+            confirmButton = { TextButton(onClick = { issue = "" }) { Text("OK") } },
+        )
+    if (login || member?.verifiedSession == false) {
+        LoginForm(
+            api,
+            member?.verifiedSession == false,
+            onMember = {
+                member = it
+                login = !it.verifiedSession
+            },
+            cancel = {
+                if (member?.verifiedSession == false) {
+                    api.jar.clear()
+                    member = null
+                }
+                login = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun LoginForm(
+    api: PublicReader,
+    second: Boolean,
+    onMember: (Member) -> Unit,
+    cancel: () -> Unit,
+) {
+    var user by remember { mutableStateOf("") }
+    var secret by remember(second) { mutableStateOf("") }
+    var rememberMe by remember { mutableStateOf(true) }
+    var recovery by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var resetting by remember { mutableStateOf(false) }
+    var registering by remember { mutableStateOf(false) }
+    if (registering) {
+        Registration(api, onMember) { registering = false }
+        return
+    }
+    if (resetting) {
+        AccountRecovery(api) { resetting = false }
+        return
+    }
+    AlertDialog(
+        onDismissRequest = { if (!busy) cancel() },
+        title = { Text(if (second) "Verify sign-in" else "Sign in") },
+        text = {
+            Column {
+                if (!second)
+                    OutlinedTextField(
+                        user,
+                        { user = it },
+                        singleLine = true,
+                        label = { Text("Username") },
+                    )
+                OutlinedTextField(
+                    secret,
+                    { secret = it },
+                    singleLine = true,
+                    label = { Text(if (second) "Verification code" else "Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    if (second) Checkbox(recovery, { recovery = it })
+                    else Checkbox(rememberMe, { rememberMe = it })
+                    Text(if (second) "Recovery code" else "Remember me")
+                }
+                if (!second)
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            secret = ""
+                            error = ""
+                            resetting = true
+                        },
+                    ) {
+                        Text("Forgot password?")
+                    }
+                if (!second)
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            secret = ""
+                            error = ""
+                            registering = true
+                        },
+                    ) {
+                        Text("Create account")
+                    }
+                if (error.isNotEmpty()) Text(error)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && secret.isNotBlank() && (second || user.isNotBlank()),
+                onClick = {
+                    scope.launch {
+                        busy = true
+                        try {
+                            onMember(
+                                if (second) api.verify(secret, recovery)
+                                else api.login(user, secret, rememberMe)
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            error =
+                                if (e is HttpFailure && e.status in listOf(401, 403))
+                                    "Check your sign-in details."
+                                else "Sign-in failed. Try again."
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            ) {
+                Text(if (second) "Verify" else "Continue")
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = cancel) { Text("Cancel") } },
+    )
+}
