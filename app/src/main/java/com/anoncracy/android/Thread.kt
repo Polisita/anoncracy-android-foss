@@ -20,7 +20,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.animateContentSize
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlin.math.roundToInt
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.rememberScrollState
@@ -228,7 +227,7 @@ internal fun Thread(
                     }
                     PostPoll(api, current, member, signIn)
                     Text(current.body, Modifier.padding(vertical = 8.dp))
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Row(Modifier.readerActionScroll()) {
                         Voting("posts", current.id, current.vote, votes, member, signIn)
                         Reactions(api, "posts", current.id, current.reactions, member, signIn)
                         DiscussionShare(current)
@@ -318,7 +317,7 @@ internal fun Thread(
                                     },
                                 ).padding(vertical = 6.dp))
                                 Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    modifier = Modifier.readerActionScroll(),
                                     verticalAlignment =
                                         androidx.compose.ui.Alignment.CenterVertically,
                                 ) {

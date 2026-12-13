@@ -1,5 +1,7 @@
 package com.anoncracy.android
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -22,6 +24,14 @@ import androidx.compose.animation.core.tween
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
+
+// A horizontalScroll can consume the reader swipe even when every action fits.
+// Keep measuring at full width so rotation, text size and folding can enable it.
+@Composable
+internal fun Modifier.readerActionScroll(): Modifier {
+    val state = rememberScrollState()
+    return horizontalScroll(state, enabled = state.maxValue > 0)
+}
 
 // Children see movement first. A gallery, text selection or a scrolling action row
 // that owns the drag cancels this recognizer. Android's system edges remain free.

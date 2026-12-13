@@ -12,10 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -379,7 +377,7 @@ private fun Reader(
                                         Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                 }
                                 Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    modifier = Modifier.readerActionScroll(),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                                 ) {
                                     Voting("posts", post.id, post.vote, votes, member, signIn)
