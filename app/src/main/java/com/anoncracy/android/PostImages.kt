@@ -1,6 +1,16 @@
 package com.anoncracy.android
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -47,7 +57,17 @@ internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = fa
     ) {
         val pager = rememberPagerState(initialPage = selected, pageCount = { post.images.size })
         val scope = rememberCoroutineScope()
-        Surface(Modifier.fillMaxSize()) {
+        val reveal = remember { androidx.compose.animation.core.Animatable(0f) }
+        LaunchedEffect(reveal) { reveal.animateTo(1f, spring(dampingRatio = 1f, stiffness = 480f)) }
+        var tools by remember { mutableStateOf(true) }
+        var pull by remember { mutableFloatStateOf(0f) }
+        var tracking by remember { mutableStateOf(false) }
+        val settle by animateFloatAsState(pull, spring(stiffness = 520f), label = "Photo return")
+        Surface(Modifier.fillMaxSize().graphicsLayer {
+            val distance = if (tracking) pull else settle
+            val progress = (distance / (size.height * .48f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+            alpha = reveal.value * (1f - .72f * progress)
+        }) {
             Column(Modifier.safeDrawingPadding().padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -57,35 +77,115 @@ internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = fa
                     TextButton(onClick = { selected = -1 }) { Text("Close gallery") }
                 }
                 HorizontalPager(pager, Modifier.fillMaxWidth().weight(1f)) { index ->
+                    val photo = post.images[index]
+                    var bounds by remember { mutableStateOf(IntSize.Zero) }
+                    var scale by remember(photo.full, pager.settledPage) { mutableFloatStateOf(1f) }
+                    var pan by remember(photo.full, pager.settledPage) { mutableStateOf(Offset.Zero) }
+                    fun transform(focus: Offset, drag: Offset, factor: Float) {
+                        val next = (scale * factor).coerceIn(1f, 5f)
+                        val center = Offset(bounds.width / 2f, bounds.height / 2f)
+                        val shift = (pan + center - focus) * (next / scale) + focus - center + drag
+                        val limit = center * (next - 1f)
+                        pan = Offset(shift.x.coerceIn(-limit.x, limit.x), shift.y.coerceIn(-limit.y, limit.y))
+                        scale = next
+                    }
+                    val zoomScope = rememberCoroutineScope()
+                    val transformState = rememberTransformableState { zoom, delta, _ ->
+                        transform(Offset(bounds.width / 2f, bounds.height / 2f), delta, zoom)
+                    }
                     AsyncImage(
                         model = post.images[index].full,
                         imageLoader = api.images,
                         contentDescription = description(index),
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().onSizeChanged { bounds = it }
+                            .pointerInput(photo.full, bounds, pager.settledPage) {
+                                detectTapGestures(
+                                    onTap = { tools = !tools },
+                                    onDoubleTap = { focus ->
+                                        val target = if (scale > 1f) 1f else 2.5f
+                                        zoomScope.launch {
+                                            // A pinch or pan can interrupt the zoom immediately.
+                                            transformState.transform {
+                                                animate(scale, target, animationSpec = spring(
+                                                    dampingRatio = 1f, stiffness = 450f,
+                                                )) { value, _ ->
+                                                    transform(focus, Offset.Zero, value / scale)
+                                                }
+                                                transform(focus, Offset.Zero, if (target == 1f) 0f else target / scale)
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            .transformable(transformState, canPan = { scale > 1f })
+                            .pointerInput(photo.full, scale == 1f, pager.settledPage) {
+                                if (scale != 1f) return@pointerInput
+                                try {
+                                    awaitEachGesture {
+                                        val start = awaitFirstDown(requireUnconsumed = false)
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.singleOrNull() ?: break
+                                            if (change.id != start.id || change.isConsumed) break
+                                            val delta = change.position - start.position
+                                            if (!change.pressed) {
+                                                if (tracking && delta.y > minOf(size.height * .23f, 128.dp.toPx())) {
+                                                    selected = -1
+                                                }
+                                                break
+                                            }
+                                            if (!tracking) {
+                                                if (delta.getDistance() < viewConfiguration.touchSlop) continue
+                                                if (delta.y < kotlin.math.abs(delta.x) * 1.4f) break
+                                                tracking = true
+                                            }
+                                            change.consume()
+                                            pull = delta.y.coerceAtLeast(0f)
+                                        }
+                                        tracking = false
+                                        pull = 0f
+                                    }
+                                } finally { tracking = false; pull = 0f }
+                            }
+                            .graphicsLayer {
+                                val distance = if (tracking) pull else settle
+                                val progress = (distance / (size.height * .48f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                val fit = (.95f + .05f * reveal.value) * (1f - .12f * progress)
+                                scaleX = scale * fit
+                                scaleY = scale * fit
+                                translationX = pan.x
+                                // Move the artwork inside the touch surface. Moving the detector
+                                // itself would subtract the previous frame from the drag distance.
+                                translationY = pan.y + if (tracking) pull else settle
+                            },
                     )
                 }
                 val caption = post.images[pager.currentPage].caption
-                if (caption.isNotBlank()) Text(caption)
-                if (post.images.size > 1)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(
-                            enabled = pager.currentPage > 0,
-                            onClick = {
-                                scope.launch { pager.animateScrollToPage(pager.currentPage - 1) }
-                            },
-                        ) {
-                            Text("Previous")
-                        }
-                        TextButton(
-                            enabled = pager.currentPage < post.images.lastIndex,
-                            onClick = {
-                                scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
-                            },
-                        ) {
-                            Text("Next")
-                        }
+                AnimatedVisibility(visible = tools) {
+                    Column {
+                        if (caption.isNotBlank()) Text(caption)
+                        if (post.images.size > 1)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                TextButton(
+                                    enabled = pager.currentPage > 0,
+                                    onClick = {
+                                        scope.launch { pager.animateScrollToPage(pager.currentPage - 1) }
+                                    },
+                                ) {
+                                    Text("Previous")
+                                }
+                                TextButton(
+                                    enabled = pager.currentPage < post.images.lastIndex,
+                                    onClick = {
+                                        scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
+                                    },
+                                ) {
+                                    Text("Next")
+                                }
+                            }
                     }
+                }
             }
         }
     }

@@ -15,6 +15,11 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
 
@@ -24,9 +29,14 @@ internal fun Modifier.readerSwipe(
     route: Any?,
     forward: Boolean = false,
     backward: Boolean = true,
+    dismiss: Boolean = false,
     onSwipe: (back: Boolean) -> Unit,
 ): Modifier = composed {
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val exit = remember(route) { Animatable(0f) }
+    var leaving by remember(route) { mutableStateOf(false) }
     val action by rememberUpdatedState(onSwipe)
     var offset by remember(route) { mutableFloatStateOf(0f) }
     var dragging by remember(route) { mutableStateOf(false) }
@@ -34,6 +44,7 @@ internal fun Modifier.readerSwipe(
     this.pointerInput(route, direction, forward, backward) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            if (leaving) return@awaitEachGesture
             val tracker = VelocityTracker()
             tracker.addPosition(down.uptimeMillis, down.position)
             val first = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
@@ -53,19 +64,35 @@ internal fun Modifier.readerSwipe(
                     if (currentEvent.changes.size > 1 || change.id != down.id) multi = true
                     delta = change.position - down.position
                     tracker.addPosition(change.uptimeMillis, change.position)
-                    offset = polarity * (delta.x * polarity).coerceIn(0f, threshold * 1.4f) * .48f
+                    offset = if (dismiss) polarity * (delta.x * polarity).coerceIn(0f, size.width.toFloat())
+                        else polarity * (delta.x * polarity).coerceIn(0f, threshold * 1.4f) * .48f
                     change.consume()
                 }
                 val speed = tracker.calculateVelocity().x * polarity
                 val travel = delta.x * polarity
-                if (ended && !multi && travel > 1.5f * abs(delta.y) &&
+                if (ended && !multi && speed > -350.dp.toPx() && travel > 1.5f * abs(delta.y) &&
                     (travel >= threshold || (travel > 36.dp.toPx() && speed > 750.dp.toPx()))) {
-                    action(polarity * direction > 0)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val back = polarity * direction > 0
+                    if (!dismiss) action(back) else {
+                        val destination = size.width * polarity
+                        val start = offset
+                        val duration = (1000 * abs(destination - start) /
+                            maxOf(speed, size.width * 4f)).toInt().coerceIn(75, 220)
+                        leaving = true
+                        scope.launch {
+                            try {
+                                exit.snapTo(start)
+                                exit.animateTo(destination, tween(duration))
+                                action(back)
+                            } finally { leaving = false }
+                        }
+                    }
                 }
             } finally {
                 offset = 0f
                 dragging = false
             }
         }
-    }.graphicsLayer { translationX = if (dragging) offset else resting }
+    }.graphicsLayer { translationX = if (leaving) exit.value else if (dragging) offset else resting }
 }

@@ -40,6 +40,25 @@ internal class VoteStore(val api: PublicReader) {
 
     val results = mutableStateMapOf<String, Vote>()
     val busy = mutableStateMapOf<String, Boolean>()
+    val failures = mutableStateMapOf<String, Boolean>()
+
+    suspend fun cast(path: String, initial: Vote, direction: Int, toggle: Boolean = true) {
+        val current = (results[path] ?: initial).direction
+        if (busy[path] == true || (!toggle && current == direction)) return
+        busy[path] = true
+        failures.remove(path)
+        try {
+            val value = if (current == direction) 0 else direction
+            val result = api.call(path, body = JSONObject().put("value", value))
+            results[path] = Vote(result.getInt("score"), result.getInt("user_vote"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures[path] = true
+        } finally {
+            busy.remove(path)
+        }
+    }
 }
 
 @Composable
@@ -54,7 +73,7 @@ internal fun Voting(
     val path = "$kind/$id/vote"
     val value = store.results[path] ?: initial
     val scope = rememberCoroutineScope()
-    var failed by remember(path) { mutableStateOf(false) }
+    val failed = store.failures[path] == true
     Row(verticalAlignment = Alignment.CenterVertically) {
         for (direction in listOf(1, -1)) {
             if (direction < 0)
@@ -77,33 +96,7 @@ internal fun Voting(
                     },
                 onClick = {
                     if (member == null) signIn()
-                    else
-                        scope.launch {
-                            if (store.busy[path] == true) return@launch
-                            store.busy[path] = true
-                            failed = false
-                            try {
-                                val result =
-                                    store.api.call(
-                                        path,
-                                        body =
-                                            JSONObject()
-                                                .put(
-                                                    "value",
-                                                    if (direction == value.direction) 0
-                                                    else direction,
-                                                ),
-                                    )
-                                store.results[path] =
-                                    Vote(result.getInt("score"), result.getInt("user_vote"))
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                failed = true
-                            } finally {
-                                store.busy.remove(path)
-                            }
-                        }
+                    else scope.launch { store.cast(path, initial, direction) }
                 },
             ) {
                 Text(

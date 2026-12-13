@@ -1,11 +1,26 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package com.anoncracy.android
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.animation.animateContentSize
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlin.math.roundToInt
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -53,6 +68,8 @@ internal fun Thread(
     votes: VoteStore,
     profile: (String) -> Unit,
     openPost: (Int) -> Unit,
+    previous: Int?,
+    next: Int?,
     focusedId: Int?,
     initialContext: CommentContext?,
     showDiscussion: () -> Unit,
@@ -111,6 +128,8 @@ internal fun Thread(
             loading = false
         }
     }
+    val haptic = LocalHapticFeedback.current
+    val position = rememberLazyListState()
     Column(modifier) {
         Row {
             TextButton(onClick = close) { Text("Back to feed") }
@@ -130,7 +149,12 @@ internal fun Thread(
                 Text("Discussion hidden")
                 return@let
             }
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp)) {
+            val entries = rows(pages, collapsed)
+            Box(Modifier.weight(1f)) {
+            PullToRefreshBox(isRefreshing = loading && pages.isNotEmpty(), onRefresh = {
+                if (!loading) attempt++
+            }, modifier = Modifier.fillMaxSize()) {
+            LazyColumn(Modifier.fillMaxSize(), state = position, contentPadding = PaddingValues(horizontal = 16.dp)) {
                 if (focusedId != null) {
                     item { Text(current.title, style = MaterialTheme.typography.titleMedium) }
                     if (ancestors.isNotEmpty() || nextParent != null) item {
@@ -166,7 +190,18 @@ internal fun Thread(
                     }
                 } else item {
                     AuthorLink(current.author, profile)
-                    Text(current.title, style = MaterialTheme.typography.headlineSmall)
+                    val pager = if (previous == null && next == null) Modifier else Modifier
+                        .readerSwipe(id, forward = next != null, backward = previous != null) { back ->
+                            (if (back) previous else next)?.let(openPost)
+                        }
+                        .semantics {
+                            customActions = listOfNotNull(
+                                previous?.let { CustomAccessibilityAction("Previous post") { openPost(it); true } },
+                                next?.let { CustomAccessibilityAction("Next post") { openPost(it); true } },
+                            )
+                        }
+                    Text(current.title, Modifier.fillMaxWidth().heightIn(min = 48.dp).then(pager),
+                        style = MaterialTheme.typography.headlineSmall)
                     PostImages(api, current)
                     current.article?.let { article ->
                         ArticleDetails(article)
@@ -210,7 +245,7 @@ internal fun Thread(
                     HorizontalDivider()
                 }
                 items(
-                    rows(pages, collapsed),
+                    entries,
                     key = { it.comment?.id?.toString() ?: "more-${it.parent}" },
                 ) { row ->
                     Column(
@@ -227,7 +262,7 @@ internal fun Thread(
                             ) {
                                 if (c.author.isBlank()) Text("Comment")
                                 else AuthorLink(c.author, profile)
-                                if (c.hasReplies || pages[c.id] != null)
+                                if (c.id in collapsed || c.hasReplies || pages[c.id] != null)
                                     TextButton(
                                         onClick = {
                                             collapsed =
@@ -239,7 +274,27 @@ internal fun Thread(
                                     }
                             }
                             if (c.id !in collapsed) {
-                                Text(c.body)
+                                Text(c.body, Modifier.fillMaxWidth().combinedClickable(
+                                    onClickLabel = "Collapse comment",
+                                    onClick = { collapsed = collapsed + c.id },
+                                    onDoubleClick = if (!c.visible) null else ({
+                                        if (member == null) signIn()
+                                        else {
+                                            val path = "comments/${c.id}/vote"
+                                            if ((votes.results[path] ?: c.vote).direction != 1 && votes.busy[path] != true) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                scope.launch { votes.cast(path, c.vote, 1, toggle = false) }
+                                            }
+                                        }
+                                    }),
+                                    onLongClickLabel = "Collapse thread",
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        val root = entries.takeWhile { it != row }
+                                            .lastOrNull { it.depth == 0 && it.comment != null }?.comment
+                                        collapsed = collapsed + (if (row.depth == 0) c.id else root?.id ?: c.id)
+                                    },
+                                ).padding(vertical = 6.dp))
                                 Row(
                                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                                     verticalAlignment =
@@ -290,6 +345,16 @@ internal fun Thread(
                             }
                     }
                 }
+            }
+            }
+            if (focusedId == null && entries.any { it.depth == 0 && it.comment != null }) {
+                JumpControl {
+                    val nextRoot = entries.indices.firstOrNull {
+                        it + 1 > position.firstVisibleItemIndex && entries[it].depth == 0 && entries[it].comment != null
+                    }
+                    scope.launch { position.animateScrollToItem(nextRoot?.plus(1) ?: 0) }
+                }
+            }
             }
             TextButton(onClick = { open(0) }, modifier = Modifier.fillMaxWidth()) {
                 Text("Join the discussion")
@@ -414,9 +479,14 @@ private fun Composer(
     }
     AlertDialog(
         onDismissRequest = { if (!busy) close() },
-        title = { Text(if (parent == 0) "Comment on post" else "Reply to comment") },
-        text = {
+        title = {
             Column {
+                ComposerGrip(expanded, !busy, { expanded = it }, close)
+                Text(if (parent == 0) "Comment on post" else "Reply to comment")
+            }
+        },
+        text = {
+            Column(Modifier.animateContentSize()) {
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "Compact editor" else "Expand editor")
                 }
@@ -485,4 +555,58 @@ private fun Composer(
             },
             dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep writing") } },
         )
+}
+
+@Composable
+private fun JumpControl(jump: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val prefs = androidx.compose.ui.platform.LocalContext.current
+        .getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE)
+    var x by remember { mutableFloatStateOf(prefs.getFloat("jumpX", 1f)) }
+    var y by remember { mutableFloatStateOf(prefs.getFloat("jumpY", 1f)) }
+    BoxWithConstraints(Modifier.fillMaxSize().padding(10.dp)) {
+        val px = with(androidx.compose.ui.platform.LocalDensity.current) { 48.dp.toPx() }
+        val w = (constraints.maxWidth - px).coerceAtLeast(1f)
+        val h = (constraints.maxHeight - px).coerceAtLeast(1f)
+        FilledTonalIconButton(
+            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); jump() },
+            modifier = Modifier.absoluteOffset { IntOffset((w*x).roundToInt(), (h*y).roundToInt()) }
+                .size(48.dp).semantics { contentDescription = "Next comment thread" }
+                .pointerInput(w, h) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                        onDragEnd = { prefs.edit().putFloat("jumpX", x).putFloat("jumpY", y).apply() },
+                    ) { change, delta ->
+                        change.consume()
+                        x = (x + delta.x / w).coerceIn(0f, 1f)
+                        y = (y + delta.y / h).coerceIn(0f, 1f)
+                    }
+                },
+        ) { Text("⌄", style = MaterialTheme.typography.titleLarge) }
+    }
+}
+
+@Composable
+private fun ComposerGrip(expanded: Boolean, enabled: Boolean, resize: (Boolean) -> Unit, close: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    var distance by remember { mutableFloatStateOf(0f) }
+    Box(Modifier.fillMaxWidth().height(30.dp).semantics { contentDescription = "Resize composer" }
+        .pointerInput(expanded, enabled) {
+            if (!enabled) return@pointerInput
+            detectVerticalDragGestures(
+                onDragStart = { distance = 0f },
+                onDragCancel = { distance = 0f },
+                onDragEnd = {
+                    if (kotlin.math.abs(distance) > 28.dp.toPx()) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (distance > 0 && !expanded) close() else resize(distance < 0)
+                    }
+                    distance = 0f
+                },
+            ) { change, delta -> change.consume(); distance += delta }
+        }, contentAlignment = Alignment.Center) {
+        Surface(Modifier.size(40.dp, 4.dp).graphicsLayer {
+            translationY = (distance * .14f).coerceIn(-10.dp.toPx(), 10.dp.toPx())
+        }, shape = CircleShape, color = MaterialTheme.colorScheme.outline) {}
+    }
 }

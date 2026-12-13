@@ -1,0 +1,1 @@
+Double-tap a comment to upvote, hold it to collapse the conversation, and pull down to refresh a discussion. Swipe between posts from the title and drag the reply editor to resize it.

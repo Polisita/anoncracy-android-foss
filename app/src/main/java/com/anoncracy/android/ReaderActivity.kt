@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package com.anoncracy.android
 
 import android.os.Bundle
@@ -7,12 +9,16 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.input.nestedscroll.*
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -78,7 +84,8 @@ private fun Reader(
     var pendingVisit by rememberSaveable { mutableStateOf<Int?>(null) }
     var mode by rememberSaveable { mutableStateOf(if (member == null) "Popular" else "Home") }
     var overlay by rememberSaveable { mutableStateOf("") }
-    var menu by remember { mutableStateOf(false) }
+    val menu = rememberDrawerState(DrawerValue.Closed)
+    val navigation = rememberCoroutineScope()
     val preferences =
         androidx.compose.ui.platform.LocalContext.current.getSharedPreferences(
             "appearance",
@@ -134,17 +141,19 @@ private fun Reader(
         else -> popular
     }
     var attempt by remember { mutableIntStateOf(0) }
+    var refreshing by remember(timeline) { mutableStateOf(false) }
     var loading by remember(timeline) { mutableStateOf(false) }
     var failed by remember(timeline) { mutableStateOf(false) }
     LaunchedEffect(timeline, timeline.cursor, attempt) {
         val cursor = timeline.cursor
-        if (timeline.loaded && timeline.lastCursor == cursor) return@LaunchedEffect
+        if (!refreshing && !failed && timeline.loaded && timeline.lastCursor == cursor) return@LaunchedEffect
         loading = true
         failed = false
         try {
-            val page = api.feed(cursor, mode, timeline.sort, timeline.posts)
+            val previous = if (cursor == null) emptyList() else timeline.posts
+            val page = api.feed(cursor, mode, timeline.sort, previous)
             timeline.sort = page.sort
-            timeline.posts = (timeline.posts + page.posts).distinctBy { it.id }
+            timeline.posts = (previous + page.posts).distinctBy { it.id }
             timeline.next = page.next?.takeUnless { it == cursor }
             timeline.lastCursor = cursor
             timeline.loaded = true
@@ -153,6 +162,7 @@ private fun Reader(
         } catch (e: Exception) {
             failed = true
         } finally {
+            refreshing = false
             loading = false
         }
     }
@@ -245,148 +255,181 @@ private fun Reader(
     BoxWithConstraints(Modifier.safeDrawingPadding().fillMaxSize()) {
         val fitsTwoPanes = maxWidth >= 720.dp
         val wide = fitsTwoPanes && sideBySide
-        Row {
-            if (wide || selected == null) {
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Box {
-                            TextButton(onClick = { menu = true }) { Text("Menu") }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                (listOf(
-                                        "Search",
-                                        "Communities",
-                                        "History",
-                                        "Reader layout",
-                                        "Support",
-                                        "Privacy Policy",
-                                    ) +
-                                        if (member != null)
-                                            listOf(
-                                                "Saved",
-                                                "Create post",
-                                                "Submissions",
-                                                "Verify email",
-                                                "Moderation",
-                                                "Create community",
-                                            )
-                                        else emptyList())
-                                    .forEach { label ->
-                                        DropdownMenuItem(
-                                            text = { Text(label) },
-                                            onClick = {
-                                                menu = false
-                                                if (label == "Reader layout") choosingLayout = true
-                                                else if (label == "Privacy Policy") links.openUri("https://anoncracy.com/privacy")
-                                                else overlay = label
-                                            },
-                                        )
+        BackHandler(menu.isOpen) { navigation.launch { menu.close() } }
+        ModalNavigationDrawer(
+            drawerState = menu,
+            gesturesEnabled = menu.isOpen || (selected == null && (member == null || mode == "Home")),
+            drawerContent = {
+                ModalDrawerSheet(Modifier.width(minOf(maxWidth * .83f, 340.dp))) {
+                    LazyColumn {
+                        item { Text("Anoncracy", Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge) }
+                        val destinations = listOf(
+                            "Search", "Communities", "History", "Reader layout", "Support", "Privacy Policy",
+                        ) + if (member != null) listOf(
+                            "Saved", "Create post", "Submissions", "Verify email", "Moderation", "Create community",
+                        ) else emptyList()
+                        items(destinations) { label ->
+                            NavigationDrawerItem(
+                                label = { Text(label) },
+                                selected = false,
+                                onClick = {
+                                    navigation.launch {
+                                        menu.close()
+                                        if (label == "Reader layout") choosingLayout = true
+                                        else if (label == "Privacy Policy") links.openUri("https://anoncracy.com/privacy")
+                                        else overlay = label
                                     }
-                            }
-                        }
-                        Text(
-                            "Anoncracy",
-                            Modifier.weight(1f).padding(16.dp),
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                        controls()
-                    }
-                    if (member != null) {
-                        TabStrip(listOf("Home", "Following", "Popular"), mode) {
-                            mode = it
-                            close()
-                        }
-                    }
-                    val feeds = listOf("Home", "Following", "Popular")
-                    val index = feeds.indexOf(mode)
-                    val swipe = if (member == null) Modifier else Modifier.readerSwipe(
-                        mode, forward = index < feeds.lastIndex, backward = index > 0,
-                    ) { previous ->
-                        mode = feeds[index + if (previous) -1 else 1]
-                        close()
-                    }
-                    LazyColumn(Modifier.weight(1f).then(swipe), state = timeline.position) {
-                        items(timeline.posts.filterNot(filters::hides), key = { it.id }) { post ->
-                            Column(
-                                Modifier.fillMaxWidth()
-                                    .clickable { openPost(post.id) }
-                                    .padding(16.dp)
-                            ) {
-                                Text(
-                                    "a/" + post.community,
-                                    modifier =
-                                        Modifier.clickable {
-                                            overlay = "community/" + post.community
-                                        },
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                AuthorLink(post.author) { overlay = "profile/" + it }
-                                Text(post.title, style = MaterialTheme.typography.titleMedium)
-                                post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
-                                PostImages(api, post, previewOnly = true)
-                                if (post.body.isNotBlank())
-                                    Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            }
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                            ) {
-                                Voting("posts", post.id, post.vote, votes, member, signIn)
-                                ReportAction(api, member, post, signIn)
-                                DiscussionShare(post)
-                                Bookmark(api, votes, post.id, post.bookmarked, member, signIn)
-                            }
-                            HorizontalDivider()
-                        }
-                        item {
-                            when {
-                                loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                                failed ->
-                                    TextButton(onClick = { attempt++ }) {
-                                        Text("Retry loading feed")
-                                    }
-                                timeline.next != null ->
-                                    TextButton(onClick = { timeline.cursor = timeline.next }) { Text("More posts") }
-                                timeline.posts.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
-                            }
-                        }
-                    }
-                    if (member != null) {
-                        Row {
-                            TextButton(onClick = { overlay = "inbox" }) { Text("Inbox") }
-                            TextButton(onClick = { overlay = "profile/" + member.name }) {
-                                Text("My profile")
-                            }
-                            TextButton(onClick = { overlay = "elections" }) { Text("Elections") }
+                                },
+                            )
                         }
                     }
                 }
-            }
-            selected?.let { id ->
-                if (wide) VerticalDivider()
-                key(id, focusedComment) {
-                    Thread(
-                        api,
-                        member,
-                        id,
-                        Modifier.weight(if (wide) 1.25f else 1f).readerSwipe(id, forward = true) { close() },
-                        close,
-                        if (fitsTwoPanes) ({ choosingLayout = true }) else null,
-                        signIn,
-                        votes,
-                        { overlay = "profile/" + it },
-                        openPost,
-                        focusedComment,
-                        initialContext,
-                        { focusedComment = null },
-                        { comment -> focusedComment = comment },
-                        { visited ->
-                            initialContext = null
-                            if (pendingVisit == visited) {
-                                api.storeHistory(member, listOf(visited) + api.history(member))
-                                pendingVisit = null
+            },
+        ) {
+            Row {
+                if (wide || selected == null) {
+                    Column(Modifier.weight(1f)) {
+                        var reading by remember(mode, selected) { mutableStateOf(false) }
+                        val headerScroll = remember(timeline, selected) {
+                            object : NestedScrollConnection {
+                                var travel = 0f
+                                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                                    val dy = consumed.y
+                                    if (dy * travel < 0) travel = 0f
+                                    travel += dy
+                                    if (travel > 38 || !timeline.position.canScrollBackward) reading = false
+                                    else if (travel < -84 && timeline.position.canScrollForward) reading = true
+                                    return Offset.Zero
+                                }
                             }
-                        },
-                    )
+                        }
+                        AnimatedVisibility(visible = !reading) {
+                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            TextButton(onClick = { navigation.launch { menu.open() } }) { Text("Menu") }
+                            Text(
+                                "Anoncracy",
+                                Modifier.weight(1f).padding(16.dp),
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            controls()
+                        }
+                        }
+                        if (member != null) {
+                            TabStrip(listOf("Home", "Following", "Popular"), mode) {
+                                if (mode == it && selected == null) {
+                                    reading = false
+                                    navigation.launch { timeline.position.animateScrollToItem(0) }
+                                } else {
+                                    mode = it
+                                    close()
+                                }
+                            }
+                        }
+                        val feeds = listOf("Home", "Following", "Popular")
+                        val index = feeds.indexOf(mode)
+                        val swipe = if (member == null) Modifier else Modifier.readerSwipe(
+                            mode, forward = index < feeds.lastIndex, backward = index > 0,
+                        ) { previous ->
+                            mode = feeds[index + if (previous) -1 else 1]
+                            close()
+                        }
+                        PullToRefreshBox(isRefreshing = refreshing, modifier = Modifier.weight(1f), onRefresh = {
+                            if (!loading && !refreshing) {
+                                refreshing = true
+                                timeline.cursor = null
+                                attempt++
+                            }
+                        }) {
+                        LazyColumn(Modifier.fillMaxSize().nestedScroll(headerScroll).then(swipe), state = timeline.position) {
+                            items(timeline.posts.filterNot(filters::hides), key = { it.id }) { post ->
+                                Column(
+                                    Modifier.fillMaxWidth()
+                                        .clickable { openPost(post.id) }
+                                        .padding(16.dp)
+                                ) {
+                                    Text(
+                                        "a/" + post.community,
+                                        modifier =
+                                            Modifier.clickable {
+                                                overlay = "community/" + post.community
+                                            },
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    AuthorLink(post.author) { overlay = "profile/" + it }
+                                    Text(post.title, style = MaterialTheme.typography.titleMedium)
+                                    post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
+                                    PostImages(api, post, previewOnly = true)
+                                    if (post.body.isNotBlank())
+                                        Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                }
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                ) {
+                                    Voting("posts", post.id, post.vote, votes, member, signIn)
+                                    ReportAction(api, member, post, signIn)
+                                    DiscussionShare(post)
+                                    Bookmark(api, votes, post.id, post.bookmarked, member, signIn)
+                                }
+                                HorizontalDivider()
+                            }
+                            item {
+                                when {
+                                    loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    failed ->
+                                        TextButton(onClick = { attempt++ }) {
+                                            Text("Retry loading feed")
+                                        }
+                                    timeline.next != null ->
+                                        TextButton(onClick = { timeline.cursor = timeline.next }) { Text("More posts") }
+                                    timeline.posts.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
+                                }
+                            }
+                        }
+                        }
+                        if (member != null) {
+                            Row {
+                                TextButton(onClick = { overlay = "inbox" }) { Text("Inbox") }
+                                TextButton(onClick = { overlay = "profile/" + member.name }) {
+                                    Text("My profile")
+                                }
+                                TextButton(onClick = { overlay = "elections" }) { Text("Elections") }
+                            }
+                        }
+                    }
+                }
+                selected?.let { id ->
+                    if (wide) VerticalDivider()
+                    val sequence = timeline.posts.filterNot(filters::hides)
+                    val current = sequence.indexOfFirst { it.id == id }
+                    key(id, focusedComment) {
+                        Thread(
+                            api,
+                            member,
+                            id,
+                            Modifier.weight(if (wide) 1.25f else 1f).readerSwipe(id, forward = true, dismiss = true) { if (selected == id) close() },
+                            close,
+                            if (fitsTwoPanes) ({ choosingLayout = true }) else null,
+                            signIn,
+                            votes,
+                            { overlay = "profile/" + it },
+                            openPost,
+                            if (current > 0) sequence[current - 1].id else null,
+                            if (current >= 0) sequence.getOrNull(current + 1)?.id else null,
+                            focusedComment,
+                            initialContext,
+                            { focusedComment = null },
+                            { comment -> focusedComment = comment },
+                            { visited ->
+                                initialContext = null
+                                if (pendingVisit == visited) {
+                                    api.storeHistory(member, listOf(visited) + api.history(member))
+                                    pendingVisit = null
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
