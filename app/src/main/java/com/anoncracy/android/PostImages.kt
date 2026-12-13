@@ -29,33 +29,45 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = false) {
     var selected by rememberSaveable(post.id) { mutableIntStateOf(-1) }
-    fun description(index: Int) =
-        post.images[index].alt.ifBlank { "Image " + (index + 1) + " for " + post.title }
+    ImagePreviews(api, post, previewOnly) { selected = it }
+    PostGallery(api, post, selected) { selected = it }
+}
+
+private fun Post.description(index: Int) =
+    images[index].alt.ifBlank { "Image " + (index + 1) + " for " + title }
+
+@Composable
+internal fun ImagePreviews(api: PublicReader, post: Post, previewOnly: Boolean, open: (Int) -> Unit) {
     val inlineImages = if (previewOnly) post.images.take(1) else post.images
     inlineImages.forEachIndexed { index, photo ->
         AsyncImage(
             model = photo.preview,
             imageLoader = api.images,
-            contentDescription = description(index),
+            contentDescription = post.description(index),
             contentScale = ContentScale.Fit,
             modifier =
                 Modifier.fillMaxWidth().heightIn(min = 90.dp, max = 260.dp).clickable(
                     onClickLabel = "Open image"
                 ) {
-                    selected = index
+                    open(index)
                 },
         )
         if (photo.caption.isNotBlank())
             Text(photo.caption, style = MaterialTheme.typography.bodySmall)
     }
     if (previewOnly && post.images.size > 1)
-        TextButton(onClick = { selected = 0 }) { Text("View all ${post.images.size} images") }
+        TextButton(onClick = { open(0) }) { Text("View all ${post.images.size} images") }
+}
+
+@Composable
+internal fun PostGallery(api: PublicReader, post: Post, selected: Int, select: (Int) -> Unit) {
     if (selected !in post.images.indices) return
     Dialog(
-        onDismissRequest = { selected = -1 },
+        onDismissRequest = { select(-1) },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val pager = rememberPagerState(initialPage = selected, pageCount = { post.images.size })
+        LaunchedEffect(pager.settledPage) { select(pager.settledPage) }
         val scope = rememberCoroutineScope()
         val reveal = remember { androidx.compose.animation.core.Animatable(0f) }
         LaunchedEffect(reveal) { reveal.animateTo(1f, spring(dampingRatio = 1f, stiffness = 480f)) }
@@ -74,7 +86,7 @@ internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = fa
                         "Image " + (pager.currentPage + 1) + " of " + post.images.size,
                         Modifier.weight(1f),
                     )
-                    TextButton(onClick = { selected = -1 }) { Text("Close gallery") }
+                    TextButton(onClick = { select(-1) }) { Text("Close gallery") }
                 }
                 HorizontalPager(pager, Modifier.fillMaxWidth().weight(1f)) { index ->
                     val photo = post.images[index]
@@ -96,7 +108,7 @@ internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = fa
                     AsyncImage(
                         model = post.images[index].full,
                         imageLoader = api.images,
-                        contentDescription = description(index),
+                        contentDescription = post.description(index),
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().onSizeChanged { bounds = it }
                             .pointerInput(photo.full, bounds, pager.settledPage) {
@@ -131,7 +143,7 @@ internal fun PostImages(api: PublicReader, post: Post, previewOnly: Boolean = fa
                                             val delta = change.position - start.position
                                             if (!change.pressed) {
                                                 if (tracking && delta.y > minOf(size.height * .23f, 128.dp.toPx())) {
-                                                    selected = -1
+                                                    select(-1)
                                                 }
                                                 break
                                             }

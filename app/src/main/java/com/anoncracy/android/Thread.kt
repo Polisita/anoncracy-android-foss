@@ -76,6 +76,9 @@ internal fun Thread(
     focusComment: (Int) -> Unit,
     onViewed: (Int) -> Unit,
 ) {
+    // A fold can dispose the header row while the discussion reloads.
+    // Keep the viewer and its current page with the discussion.
+    var galleryPage by rememberSaveable(id) { mutableIntStateOf(-1) }
     var post by remember { mutableStateOf<Post?>(null) }
     var ancestors by remember { mutableStateOf(emptyList<Comment>()) }
     var nextParent by remember { mutableStateOf<Int?>(null) }
@@ -149,6 +152,7 @@ internal fun Thread(
                 Text("Discussion hidden")
                 return@let
             }
+            if (focusedId == null) PostGallery(api, current, galleryPage) { galleryPage = it }
             val entries = rows(pages, collapsed)
             Box(Modifier.weight(1f)) {
             PullToRefreshBox(isRefreshing = loading && pages.isNotEmpty(), onRefresh = {
@@ -202,7 +206,7 @@ internal fun Thread(
                         }
                     Text(current.title, Modifier.fillMaxWidth().heightIn(min = 48.dp).then(pager),
                         style = MaterialTheme.typography.headlineSmall)
-                    PostImages(api, current)
+                    ImagePreviews(api, current, previewOnly = false) { galleryPage = it }
                     current.article?.let { article ->
                         ArticleDetails(article)
                         article.relatedHash?.let { RelatedDiscussions(api, it, current.id, openPost) }

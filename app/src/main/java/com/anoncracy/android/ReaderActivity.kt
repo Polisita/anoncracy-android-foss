@@ -252,6 +252,18 @@ private fun Reader(
         }
         return
     }
+    // The feed pane is removed on fold when a discussion is selected.
+    // Resolve the photo against this account's visible timeline outside that pane.
+    var galleryPost by rememberSaveable(mode) { mutableStateOf<Int?>(null) }
+    var galleryPage by rememberSaveable(mode) { mutableIntStateOf(-1) }
+    galleryPost?.let { postId ->
+        timeline.posts.firstOrNull { it.id == postId && !filters.hides(it) }?.let { post ->
+            PostGallery(api, post, galleryPage) { page ->
+                galleryPage = page
+                if (page < 0) galleryPost = null
+            }
+        }
+    }
     BoxWithConstraints(Modifier.safeDrawingPadding().fillMaxSize()) {
         val fitsTwoPanes = maxWidth >= 720.dp
         val wide = fitsTwoPanes && sideBySide
@@ -359,7 +371,10 @@ private fun Reader(
                                     AuthorLink(post.author) { overlay = "profile/" + it }
                                     Text(post.title, style = MaterialTheme.typography.titleMedium)
                                     post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
-                                    PostImages(api, post, previewOnly = true)
+                                    ImagePreviews(api, post, previewOnly = true) { index ->
+                                        galleryPost = post.id
+                                        galleryPage = index
+                                    }
                                     if (post.body.isNotBlank())
                                         Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                 }
