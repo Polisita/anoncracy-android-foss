@@ -55,22 +55,32 @@ internal fun Modifier.readerSwipe(
             val initial = first.position - down.position
             if (abs(initial.x) <= 1.6f * abs(initial.y)) return@awaitEachGesture
             val polarity = sign(initial.x)
-            var delta = initial
-            var multi = false
+            tracker.addPosition(first.uptimeMillis, first.position)
+            var lastMove = first.uptimeMillis
+            var multi = first.id != down.id || currentEvent.changes.size > 1
             val threshold = (size.width * .24f).coerceIn(64.dp.toPx(), 124.dp.toPx())
             dragging = true
             try {
                 val ended = horizontalDrag(first.id) { change ->
                     if (currentEvent.changes.size > 1 || change.id != down.id) multi = true
-                    delta = change.position - down.position
+                    val delta = change.position - down.position
+                    lastMove = change.uptimeMillis
                     tracker.addPosition(change.uptimeMillis, change.position)
                     offset = if (dismiss) polarity * (delta.x * polarity).coerceIn(0f, size.width.toFloat())
                         else polarity * (delta.x * polarity).coerceIn(0f, threshold * 1.4f) * .48f
                     change.consume()
                 }
-                val speed = tracker.calculateVelocity().x * polarity
+                // horizontalDrag reports moves, but the lift can carry the final
+                // distance or a reversal. Never commit from a stale move sample.
+                if (!ended || multi) return@awaitEachGesture
+                val up = currentEvent.changes.singleOrNull() ?: return@awaitEachGesture
+                if (up.id != down.id || up.pressed) return@awaitEachGesture
+                val delta = up.position - down.position
+                if (up.uptimeMillis > lastMove) tracker.addPosition(up.uptimeMillis, up.position)
+                val speed = if (up.uptimeMillis - lastMove >= 100L) 0f
+                    else tracker.calculateVelocity().x * polarity
                 val travel = delta.x * polarity
-                if (ended && !multi && speed > -350.dp.toPx() && travel > 1.5f * abs(delta.y) &&
+                if (speed > -350.dp.toPx() && travel > 1.5f * abs(delta.y) &&
                     (travel >= threshold || (travel > 36.dp.toPx() && speed > 750.dp.toPx()))) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val back = polarity * direction > 0
