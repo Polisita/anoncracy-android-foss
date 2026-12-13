@@ -1,0 +1,1 @@
+See who you’re replying to and read the original comment while you type. The editor keeps formatting and Send above the keyboard in landscape. Screen readers can announce when your reply posts.

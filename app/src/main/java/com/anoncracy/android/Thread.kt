@@ -2,6 +2,11 @@
 
 package com.anoncracy.android
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.*
@@ -24,6 +29,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import java.util.UUID
@@ -98,14 +104,20 @@ internal fun Thread(
     var target by remember {
         mutableStateOf(member?.let { api.vault.get(targetKey)?.toIntOrNull() })
     }
+    val position = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     fun open(parent: Int) {
         if (member == null) signIn()
         else {
             api.vault.put(targetKey, parent.toString())
             target = parent
+            if (parent != 0) {
+                // Anchor by the visible lazy key, including on a focused reply with ancestors.
+                position.layoutInfo.visibleItemsInfo.firstOrNull { it.key == parent.toString() }
+                    ?.let { row -> scope.launch { position.animateScrollToItem(row.index) } }
+            }
         }
     }
-    val scope = rememberCoroutineScope()
     LaunchedEffect(id, attempt, sort) {
         error = ""
         loading = true
@@ -132,7 +144,6 @@ internal fun Thread(
         }
     }
     val haptic = LocalHapticFeedback.current
-    val position = rememberLazyListState()
     Column(modifier) {
         Row {
             TextButton(onClick = close) { Text("Back to feed") }
@@ -145,7 +156,11 @@ internal fun Thread(
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (error.isNotEmpty())
             TextButton(onClick = { attempt++ }) { Text("Retry loading discussion") }
-        if (notice.isNotEmpty()) Text(notice, Modifier.padding(horizontal = 16.dp))
+        if (notice.isNotEmpty()) {
+            // A partially scrolled post can extend its semantics above the clipped list.
+            Text(notice, Modifier.zIndex(1f).padding(horizontal = 16.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite })
+        }
         val filters = LocalFilters.current
         post?.let { current ->
             if (filters.hides(current)) {
@@ -254,6 +269,9 @@ internal fun Thread(
                 ) { row ->
                     Column(
                         Modifier.fillMaxWidth().padding(start = (row.depth.coerceAtMost(5) * 10).dp)
+                            .then(if (target != null && row.comment?.id == target)
+                                Modifier.background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .45f),
+                                    MaterialTheme.shapes.small) else Modifier)
                     ) {
                         val c = row.comment
                         if (c != null && filters.blocks(c.authorId)) {
@@ -400,11 +418,19 @@ internal fun Thread(
     if (member != null)
         target?.let { parent ->
             key(member.id, id, parent) {
+                // Resolve context against current visibility. Never store parent text in drafts.
+                val filters = LocalFilters.current
+                val source = post?.takeUnless { filters.hides(it) }
+                val reply = if (parent == 0 || source == null) null else pages.values.asSequence()
+                    .flatMap { it.comments.asSequence() }
+                    .firstOrNull { it.id == parent && it.visible && !filters.blocks(it.authorId) }
                 Composer(
                     api,
                     member.id,
                     id,
                     parent,
+                    contextTitle = if (parent == 0) source?.title else reply?.author,
+                    contextBody = if (parent == 0) source?.body else reply?.body,
                     close = {
                         api.vault.put(targetKey, null)
                         target = null
@@ -463,6 +489,8 @@ private fun Composer(
     member: Int,
     post: Int,
     parent: Int,
+    contextTitle: String?,
+    contextBody: String?,
     close: () -> Unit,
     sent: (String) -> Unit,
 ) {
@@ -481,68 +509,105 @@ private fun Composer(
         }
         field = value
     }
-    AlertDialog(
+    // Keep the toolbar's selection, scroll and link dialog when the keyboard moves it.
+    val toolbar = remember {
+        movableContentOf<TextFieldValue, Boolean, (TextFieldValue) -> Unit> { value, enabled, update ->
+            ReplyFormatting(value, enabled, update)
+        }
+    }
+    Dialog(
         onDismissRequest = { if (!busy) close() },
-        title = {
-            Column {
-                ComposerGrip(expanded, !busy, { expanded = it }, close)
-                Text(if (parent == 0) "Comment on post" else "Reply to comment")
-            }
-        },
-        text = {
-            Column(Modifier.animateContentSize()) {
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Compact editor" else "Expand editor")
-                }
-                OutlinedTextField(
-                    field,
-                    { edit(it) },
-                    enabled = !busy,
-                    label = { Text("Your reply") },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = if (expanded) 6 else 2,
-                    maxLines = if (expanded) 10 else 4,
-                )
-                ReplyFormatting(field, !busy, ::edit)
-                if (field.text.isNotEmpty())
-                    TextButton(enabled = !busy, onClick = { discard = true }) {
-                        Text("Discard draft")
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            Box(Modifier.matchParentSize().clearAndSetSemantics {}.clickable(enabled = !busy) { close() })
+            Surface(
+                Modifier.safeDrawingPadding().padding(8.dp).widthIn(max = 560.dp).fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                tonalElevation = 6.dp,
+            ) {
+                BoxWithConstraints {
+                    // Use the space left by the IME, including split-screen and folded windows.
+                    val short = maxHeight < 292.dp
+                    val title = when {
+                        contextTitle.isNullOrBlank() -> if (parent == 0) "Comment on post" else "Reply to comment"
+                        parent == 0 -> "Commenting on $contextTitle"
+                        else -> "Replying to $contextTitle"
                     }
-                if (error.isNotEmpty()) Text(error)
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = !busy && field.text.isNotBlank(),
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        try {
-                            val msg =
-                                api.reply(
-                                    post,
-                                    parent.takeIf { it != 0 },
-                                    field.text.trim(),
-                                    draft.getString("key"),
-                                )
-                            api.vault.put(name, null)
-                            close()
-                            sent(msg)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            error = "Reply couldn’t be confirmed. Your draft is saved."
-                        } finally {
-                            busy = false
+                    Column(Modifier.padding(horizontal = 16.dp).padding(bottom = if (short) 0.dp else 6.dp)) {
+                        if (!short) ComposerGrip(expanded, !busy, { expanded = it }, close)
+                        Row(Modifier.padding(top = if (short) 4.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (!short) {
+                                TextButton(onClick = { expanded = !expanded }) {
+                                    Text(if (expanded) "Compact editor" else "Expand editor")
+                                }
+                            } else if (!contextBody.isNullOrBlank() && parent != 0) {
+                                Text(contextBody, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Column(Modifier.weight(1f, fill = false).animateContentSize().verticalScroll(rememberScrollState())) {
+                            if (!short && !contextBody.isNullOrBlank() && (expanded || parent != 0)) {
+                                Text(contextBody, Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = if (expanded) 5 else 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedTextField(
+                                field, { edit(it) }, enabled = !busy, label = { Text("Your reply") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = if (short) 1 else if (expanded) 6 else 2,
+                                maxLines = if (short) 2 else if (expanded) 10 else 4,
+                            )
+                            if (error.isNotEmpty()) Text(error)
+                        }
+                        if (!short) toolbar(field, !busy, ::edit)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (short) {
+                                Box(Modifier.weight(1f)) { toolbar(field, !busy, ::edit) }
+                            } else {
+                                if (field.text.isNotEmpty()) {
+                                    TextButton(enabled = !busy, onClick = { discard = true }) { Text("Discard draft") }
+                                }
+                                Spacer(Modifier.weight(1f))
+                            }
+                            TextButton(enabled = !busy, onClick = close) { Text("Close") }
+                            TextButton(
+                                enabled = !busy && field.text.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        try {
+                                            val msg =
+                                                api.reply(
+                                                    post,
+                                                    parent.takeIf { it != 0 },
+                                                    field.text.trim(),
+                                                    draft.getString("key"),
+                                                )
+                                            api.vault.put(name, null)
+                                            close()
+                                            sent(msg)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            error = "Reply couldn’t be confirmed. Your draft is saved."
+                                        } finally {
+                                            busy = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("Send")
+                            }
                         }
                     }
-                },
-            ) {
-                Text("Send")
+                }
             }
-        },
-        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Close") } },
-    )
+        }
+    }
     if (discard)
         AlertDialog(
             onDismissRequest = { discard = false },
