@@ -168,6 +168,13 @@ internal fun Thread(
             }
             if (focusedId == null) PostGallery(api, current, galleryPage) { galleryPage = it }
             val entries = rows(pages, collapsed)
+            val eligible = remember(pages, ancestors, filters, collapsed, showAncestors) {
+                (entries.mapNotNull { it.comment } + if (showAncestors) ancestors else emptyList())
+                    .filter { it.visible && it.id !in collapsed && !filters.blocks(it.authorId) }
+                    .mapTo(mutableSetOf()) { it.id }
+            }
+            val counts = discussionViews(api, id, member?.id, position, eligible,
+                galleryPage < 0 && !searching && editing == null && target == null && !sortMenu)
             Box(Modifier.weight(1f)) {
             PullToRefreshBox(isRefreshing = loading && pages.isNotEmpty(), onRefresh = {
                 if (!loading) attempt++
@@ -202,12 +209,17 @@ internal fun Thread(
                             Text("Comment from a blocked account")
                             return@items
                         }
-                        if (parent.author.isNotBlank()) AuthorLink(parent.author, profile)
+                        if (parent.author.isNotBlank()) AuthorLink(parent.author, parent.authorIsModerator, profile)
                         Text(parent.body)
+                        ViewCount(counts[parent.id])
                         HorizontalDivider()
                     }
-                } else item {
-                    AuthorLink(current.author, profile)
+                } else item(key = "post-$id") {
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AuthorLink(current.author, current.authorIsModerator, profile)
+                        ViewCount(counts[0])
+                    }
                     val pager = if (previous == null && next == null) Modifier else Modifier
                         .readerSwipe(id, forward = next != null, backward = previous != null) { back ->
                             (if (back) previous else next)?.let(openPost)
@@ -282,7 +294,7 @@ internal fun Thread(
                                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                             ) {
                                 if (c.author.isBlank()) Text("Comment")
-                                else AuthorLink(c.author, profile)
+                                else AuthorLink(c.author, c.authorIsModerator, profile)
                                 if (c.id in collapsed || c.hasReplies || pages[c.id] != null)
                                     TextButton(
                                         onClick = {
@@ -316,6 +328,7 @@ internal fun Thread(
                                         collapsed = collapsed + (if (row.depth == 0) c.id else root?.id ?: c.id)
                                     },
                                 ).padding(vertical = 6.dp))
+                                ViewCount(counts[c.id])
                                 Row(
                                     modifier = Modifier.readerActionScroll(),
                                     verticalAlignment =

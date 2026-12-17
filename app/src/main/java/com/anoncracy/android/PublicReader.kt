@@ -29,10 +29,12 @@ internal data class Post(
     val authorId: Int,
     val viewerIsAuthor: Boolean,
     val sensitive: Boolean,
+    val protectShareTitle: Boolean,
     val title: String,
     val body: String,
     val images: List<PostImage>,
     val author: String,
+    val authorIsModerator: Boolean,
     val vote: Vote,
     val bookmarked: Boolean,
     val article: ArticleLink?,
@@ -54,6 +56,7 @@ internal data class Comment(
     val editedAt: String?,
     val authorId: Int,
     val author: String,
+    val authorIsModerator: Boolean,
     val body: String,
     val hasReplies: Boolean,
     val vote: Vote,
@@ -312,11 +315,13 @@ internal class PublicReader(context: Context, base: String) {
             optInt("author_id"),
             optBoolean("viewer_is_author"),
             optBoolean("is_sensitive"),
+            !visible(),
             getString("title"),
             text("content").ifBlank { text("excerpt_plain") },
             photos.ifEmpty { listOfNotNull(preview) },
             if (optBoolean("is_anonymous")) ""
             else optJSONObject("author")?.text("user_name").orEmpty(),
+            visible() && !optBoolean("is_anonymous") && optBoolean("author_is_moderator"),
             vote(),
             optBoolean("is_bookmarked"),
             article,
@@ -328,7 +333,7 @@ internal class PublicReader(context: Context, base: String) {
     suspend fun feed(cursor: String?, mode: String, effectiveSort: String?, previous: List<Post>): FeedPage {
         val fallback = if (mode == "Popular") "hot" else "best"
         val order = effectiveSort ?: fallback
-        val q = mutableMapOf("limit" to "30")
+        val q = mutableMapOf("limit" to if (cursor == null) "16" else "30")
         if (mode != "Popular") q["following"] = "true"
         if (mode == "Home") q["home_fill"] = "true"
         if (cursor == null) q["default_sort"] = fallback
@@ -357,6 +362,7 @@ internal class PublicReader(context: Context, base: String) {
             if (visible && !optBoolean("is_anonymous"))
                 optJSONObject("author")?.text("user_name").orEmpty()
             else "",
+            visible && !optBoolean("is_anonymous") && optBoolean("author_is_moderator"),
             if (visible) text("content") else "[Unavailable]",
             optBoolean("has_replies"),
             vote(),

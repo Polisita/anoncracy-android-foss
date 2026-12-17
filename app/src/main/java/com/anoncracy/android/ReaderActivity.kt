@@ -26,29 +26,72 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 
 class ReaderActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-        )
+        val selection = ThemeSelection(getSharedPreferences("appearance", MODE_PRIVATE))
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme(
-                colorScheme =
-                    darkColorScheme(
-                        primary = Color(0xFFBBA5FF),
-                        surface = Color(0xFF16141D),
-                        background = Color(0xFF16141D),
-                    )
-            ) {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    MemberReader((application as ReaderApp).reader)
+            val theme = selection.current
+            LaunchedEffect(theme) {
+                val transparent = android.graphics.Color.TRANSPARENT
+                val bars = if (theme == Appearance.Light) SystemBarStyle.light(transparent, android.graphics.Color.BLACK)
+                    else SystemBarStyle.dark(transparent)
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+            }
+            CompositionLocalProvider(LocalThemeSelection provides selection) {
+                MaterialTheme(colorScheme = remember(theme) { theme.colors() }) {
+                    Surface(modifier = Modifier.fillMaxSize()) {
+                        var launching by rememberSaveable { mutableStateOf(true) }
+                        val startup by produceState<ReaderStartup?>(null) {
+                            val api = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                (application as ReaderApp).reader
+                            }
+                            val saved = api.jar.hasSession()
+                            val mode = if (saved) "Home" else "Popular"
+                            val page = async(Dispatchers.IO) {
+                                try {
+                                    Result.success(api.feed(null, mode, null, emptyList()))
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure<FeedPage>(e)
+                                }
+                            }
+                            value = ReaderStartup(api, mode, page)
+                        }
+                        Box(Modifier.fillMaxSize()) {
+                            startup?.let { MemberReader(it) { launching = false } }
+                            if (launching || startup == null) LaunchGavel()
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+// One page per activity, never shared across readers or reused after a session change.
+private class ReaderStartup(
+    val api: PublicReader,
+    private val mode: String,
+    private var page: Deferred<Result<FeedPage>>?,
+) {
+    fun discard() {
+        page?.cancel()
+        page = null
+    }
+
+    suspend fun take(requested: String): FeedPage? {
+        if (requested != mode) discard()
+        val pending = page ?: return null
+        page = null
+        return pending.await().getOrThrow()
     }
 }
 
@@ -69,8 +112,10 @@ private fun rememberFeedTimeline(revision: Int): FeedTimeline = key(revision) {
 
 @Composable
 private fun Reader(
+    startup: ReaderStartup,
     api: PublicReader,
     member: Member?,
+    onReady: () -> Unit,
     controls: @Composable () -> Unit,
     signIn: () -> Unit,
 ) {
@@ -90,6 +135,8 @@ private fun Reader(
             android.content.Context.MODE_PRIVATE,
         )
     var sideBySide by remember { mutableStateOf(preferences.getBoolean("side-by-side", true)) }
+    var choosingAppearance by rememberSaveable { mutableStateOf(false) }
+    AppearancePicker(api, member, choosingAppearance) { choosingAppearance = false }
     var choosingLayout by rememberSaveable { mutableStateOf(false) }
     if (choosingLayout) {
         AlertDialog(
@@ -149,16 +196,19 @@ private fun Reader(
         failed = false
         try {
             val previous = if (cursor == null) emptyList() else timeline.posts
-            val page = api.feed(cursor, mode, timeline.sort, previous)
+            val initial = if (cursor == null && timeline.sort == null) startup.take(mode) else null
+            val page = initial ?: api.feed(cursor, mode, timeline.sort, previous)
             timeline.sort = page.sort
             timeline.posts = (previous + page.posts).distinctBy { it.id }
             timeline.next = page.next?.takeUnless { it == cursor }
             timeline.lastCursor = cursor
             timeline.loaded = true
+            onReady()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             failed = true
+            onReady()
         } finally {
             refreshing = false
             loading = false
@@ -274,7 +324,7 @@ private fun Reader(
                     LazyColumn {
                         item { Text("Anoncracy", Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge) }
                         val destinations = listOf(
-                            "Search", "Communities", "History", "Reader layout", "Support", "Privacy Policy",
+                            "Search", "Communities", "History", "Appearance", "Reader layout", "Support", "Privacy Policy",
                         ) + if (member != null) listOf(
                             "Saved", "Create post", "Submissions", "Verify email", "Moderation", "Create community",
                         ) else emptyList()
@@ -285,7 +335,8 @@ private fun Reader(
                                 onClick = {
                                     navigation.launch {
                                         menu.close()
-                                        if (label == "Reader layout") choosingLayout = true
+                                        if (label == "Appearance") choosingAppearance = true
+                                        else if (label == "Reader layout") choosingLayout = true
                                         else if (label == "Privacy Policy") links.openUri("https://anoncracy.com/privacy")
                                         else overlay = label
                                     }
@@ -366,7 +417,7 @@ private fun Reader(
                                             },
                                         color = MaterialTheme.colorScheme.primary,
                                     )
-                                    AuthorLink(post.author) { overlay = "profile/" + it }
+                                    AuthorLink(post.author, post.authorIsModerator) { overlay = "profile/" + it }
                                     Text(post.title, style = MaterialTheme.typography.titleMedium)
                                     post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
                                     ImagePreviews(api, post, previewOnly = true) { index ->
@@ -450,7 +501,8 @@ private fun Reader(
 }
 
 @Composable
-private fun MemberReader(api: PublicReader) {
+private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
+    val api = startup.api
     var member by remember { mutableStateOf<Member?>(null) }
     var ready by remember { mutableStateOf(false) }
     var login by remember { mutableStateOf(false) }
@@ -461,17 +513,23 @@ private fun MemberReader(api: PublicReader) {
     LaunchedEffect(retry) {
         issue = ""
         try {
-            if (api.jar.hasSession()) member = api.restore()
+            if (api.jar.hasSession()) {
+                member = api.restore()
+                if (member?.verifiedSession != true) startup.discard()
+            }
             ready = true
         } catch (e: HttpFailure) {
+            startup.discard()
             if (e.status == 401 || e.status == 403) {
                 api.jar.clear()
                 ready = true
             } else issue = "Couldn’t restore session"
         } catch (e: java.io.IOException) {
+            startup.discard()
             issue = "Couldn’t restore session"
         }
     }
+    LaunchedEffect(issue) { if (issue.isNotEmpty()) onReady() }
     if (!ready) {
         Column(Modifier.safeDrawingPadding().padding(16.dp)) {
             if (issue.isEmpty()) LinearProgressIndicator()
@@ -481,22 +539,39 @@ private fun MemberReader(api: PublicReader) {
     }
     val verified = member?.takeIf { it.verifiedSession }
     val filters = remember(verified?.id) { MemberFilters(api) }
-    LaunchedEffect(filters) {
+    var filtersReady by remember(filters) { mutableStateOf(verified == null) }
+    var filterError by remember(filters) { mutableStateOf(false) }
+    var filterAttempt by remember(filters) { mutableIntStateOf(0) }
+    LaunchedEffect(filters, filterAttempt) {
         if (verified != null) {
             try {
                 filters.refresh()
+                filtersReady = true
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                issue = "Couldn’t refresh blocked accounts."
+                startup.discard()
+                filterError = true
+                onReady()
             }
         }
+    }
+    if (!filtersReady) {
+        Column(Modifier.safeDrawingPadding().padding(16.dp)) {
+            if (filterError) {
+                Text("Couldn’t load hidden posts and blocked accounts.")
+                TextButton(onClick = { filterError = false; filterAttempt++ }) { Text("Retry") }
+            } else LinearProgressIndicator()
+        }
+        return
     }
     CompositionLocalProvider(LocalFilters provides filters) {
         key(verified?.id) {
             Reader(
+                startup,
                 api,
                 verified,
+                onReady = onReady,
                 controls = {
                     TextButton(
                         enabled = !busy,
@@ -506,6 +581,7 @@ private fun MemberReader(api: PublicReader) {
                                 scope.launch {
                                     busy = true
                                     try {
+                                        startup.discard()
                                         api.logout()
                                         member = null
                                     } catch (e: java.io.IOException) {
@@ -534,6 +610,7 @@ private fun MemberReader(api: PublicReader) {
             api,
             member?.verifiedSession == false,
             onMember = {
+                startup.discard()
                 member = it
                 login = !it.verifiedSession
             },

@@ -1,5 +1,11 @@
 package com.anoncracy.android
 
+import androidx.compose.ui.semantics.stateDescription
+
+import androidx.compose.ui.graphics.Color
+
+import androidx.compose.ui.graphics.luminance
+
 import android.animation.ValueAnimator
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -118,12 +124,18 @@ internal fun Voting(
 }
 
 @Composable
-internal fun AuthorLink(name: String, open: (String) -> Unit) {
+internal fun AuthorLink(name: String, moderator: Boolean, open: (String) -> Unit) {
     if (Regex("[A-Za-z0-9][A-Za-z0-9_-]{1,18}[A-Za-z0-9]").matches(name))
         Text(
             "u/$name",
-            Modifier.clickable { open(name) }.padding(vertical = 6.dp),
-            color = MaterialTheme.colorScheme.primary,
+            Modifier.clickable { open(name) }.padding(vertical = 6.dp)
+                .semantics { if (moderator) stateDescription = "Community moderator" },
+            fontWeight = if (moderator) androidx.compose.ui.text.font.FontWeight.SemiBold else null,
+            color = when {
+                !moderator -> MaterialTheme.colorScheme.primary
+                MaterialTheme.colorScheme.surface.luminance() < 0.4f -> Color(0xFF5EEAD4)
+                else -> Color(0xFF00665B)
+            },
         )
 }
 

@@ -439,6 +439,7 @@ private val flags =
         "allow_crossposts_out" to "Outgoing crossposts",
         "require_post_flair" to "Require flair",
         "is_sensitive" to "Mature community",
+        "public_post_views" to "Show post views publicly",
     )
 
 @Composable
@@ -448,7 +449,9 @@ private fun CommunityFlags(api: PublicReader, id: Int, denied: () -> Unit) {
         val changes = remember(doc) { mutableStateMapOf<String, Boolean>() }
         val editable = doc.optBoolean("can_edit")
         Column(Modifier.verticalScroll(rememberScrollState())) {
+            val supportsViews by produceState(false, api, id) { value = api.supportsViews() }
             flags.forEach { (key, title) ->
+                if (key == "public_post_views" && !supportsViews) return@forEach
                 val camel =
                     key.split("_").let {
                         it.first() +
@@ -461,7 +464,7 @@ private fun CommunityFlags(api: PublicReader, id: Int, denied: () -> Unit) {
                         key,
                         current.optBoolean(
                             camel,
-                            key !in listOf("is_sensitive", "require_post_flair"),
+                            key !in listOf("is_sensitive", "require_post_flair", "public_post_views"),
                         ),
                     )
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {

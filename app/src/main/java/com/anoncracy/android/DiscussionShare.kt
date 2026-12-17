@@ -46,19 +46,8 @@ internal fun DiscussionShare(post: Post, comment: Int? = null) {
     val label = if (comment == null) "Share post" else "Share comment"
     IconButton(
         onClick = {
-            val host = "https://anoncracy.com"
-            val name = post.community.lowercase()
-            val link =
-                when {
-                    comment == null -> "$host/posts/" + post.id
-                    name.matches(Regex("[a-z0-9_-]+")) ->
-                        "$host/a/$name/comments/" +
-                            post.id.toString(36) +
-                            "/comment/c" +
-                            comment.toString(36) +
-                            "?context=3"
-                    else -> "$host/comments/$comment?context=3"
-                }
+            val title = if (post.protectShareTitle) null else post.title
+            val link = discussionShareUrl(post.community, post.id, title, comment)
             val send =
                 Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
             context.startActivity(Intent.createChooser(send, null))
