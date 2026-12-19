@@ -1,0 +1,1 @@
+Tap a comment header to collapse replies or double tap to upvote. A separate editor protects drafts on federated comments. This update also fixes a build error on newer Java installations.

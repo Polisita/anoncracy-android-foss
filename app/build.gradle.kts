@@ -3,6 +3,12 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.1.21"
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.21"
 }
+// Match compileOptions even when Gradle runs on a newer JDK.
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
 android {
     namespace = "com.anoncracy.android"
     compileSdk = 36
@@ -14,8 +20,8 @@ android {
         applicationId = "com.anoncracy.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.0.11"
+        versionCode = 33
+        versionName = "1.0.12"
     }
     buildFeatures { compose = true; buildConfig = true }
 }
