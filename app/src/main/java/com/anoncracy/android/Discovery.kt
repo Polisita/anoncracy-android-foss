@@ -157,7 +157,12 @@ internal fun RecentlyViewed(api: PublicReader, member: Member?, open: (Int) -> U
         if (ids.isNotEmpty()) TextButton(onClick = { confirm = true }) { Text("Clear history") }
     }
     val posts = page.mapNotNull { resolved[it] }
-    LazyColumn {
+    val position = rememberLazyListState()
+    if (loading && posts.isEmpty()) {
+        LinearProgressIndicator()
+        return
+    }
+    LazyColumn(state = position) {
         items(posts, key = { it.id }) { post ->
             Row {
                 Column(Modifier.weight(1f)) { FeedPreview(api, post, open) }

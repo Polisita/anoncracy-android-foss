@@ -213,6 +213,11 @@ internal fun Pages(
         var next by remember { mutableStateOf<Pair<String, String>?>(null) }
         var windows by remember { mutableStateOf(emptyList<FeedWindow>()) }
         var records by remember { mutableStateOf(emptyList<JSONObject>()) }
+        // Restore the visible rows from the current authenticated API. Saving just
+        // the page depth avoids retaining private records, reveals or stale cursors.
+        val position = rememberLazyListState()
+        var depth by rememberSaveable { mutableIntStateOf(1) }
+        var loaded by remember { mutableIntStateOf(0) }
         var attempt by remember { mutableIntStateOf(0) }
         var loading by remember { mutableStateOf(true) }
         var failed by remember { mutableStateOf(false) }
@@ -270,6 +275,8 @@ internal fun Pages(
                         next = "offset" to offset.toString()
                     if (favoriteCommunityIds != null && next != null) cursor = next
                 }
+                loaded++
+                if (loaded < depth && next != null) cursor = next else depth = loaded
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -290,7 +297,11 @@ internal fun Pages(
         val feed = remember(visible, remote, resolvedFeedSort, query) {
             interleave(visible, remote, resolvedFeedSort, query["period"] ?: "all") { it.signal(false) }
         }
-        LazyColumn {
+        // A temporary loading row would clamp a restored list position to zero.
+        if (loaded < depth) {
+            if (failed) TextButton(onClick = { attempt++ }) { Text("Retry loading") }
+            else LinearProgressIndicator()
+        } else LazyColumn(state = position) {
             if (header != null) item { header() }
             items(feed) {
                 if (it.local != null) row(it.local) else RemoteCard(it.remote!!)

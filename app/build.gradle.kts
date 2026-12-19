@@ -20,8 +20,8 @@ android {
         applicationId = "com.anoncracy.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 34
-        versionName = "1.0.13"
+        versionCode = 35
+        versionName = "1.0.14"
     }
     buildFeatures { compose = true; buildConfig = true }
 }

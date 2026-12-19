@@ -6,9 +6,10 @@ to vote, follow communities, write replies and use your inbox. On wider screens
 you can keep a discussion beside the feed.
 
 Swipe across the signed-in feed to change tabs. Swipe horizontally in the
-thread reading area to return to the feed. Galleries and scrollable action
-strips handle their own drags. Back buttons and Android system Back remain
-available.
+thread reading area to return to the list that opened the discussion. Back
+to feed goes straight to the feed. Swipe a title to move between posts opened
+from the feed. Galleries and scrollable action strips handle their own drags.
+Back buttons and Android system Back remain available.
 
 ## Build from source
 

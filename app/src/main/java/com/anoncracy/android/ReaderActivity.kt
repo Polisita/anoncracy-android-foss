@@ -18,7 +18,9 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
@@ -111,6 +113,26 @@ private fun rememberFeedTimeline(revision: Int): FeedTimeline = key(revision) {
     remember { FeedTimeline(position) }
 }
 
+// Keep only route identifiers here. A screen's rememberSaveable UI state is scoped
+// to this visit. API responses, one-off reveals and composer bodies stay out of it.
+private data class ReaderScreen(
+    val key: Int = 0,
+    val overlay: String = "",
+    val post: Int? = null,
+    val comment: Int? = null,
+    val fromFeed: Boolean = false,
+)
+
+private val screenSaver = listSaver<List<ReaderScreen>, Any>(
+    save = { stack -> stack.flatMap { listOf(it.key, it.overlay, it.post ?: 0, it.comment ?: 0, it.fromFeed) } },
+    restore = { fields ->
+        fields.chunked(5).map {
+            ReaderScreen(it[0] as Int, it[1] as String, (it[2] as Int).takeIf { id -> id > 0 },
+                (it[3] as Int).takeIf { id -> id > 0 }, it[4] as Boolean)
+        }
+    },
+)
+
 @Composable
 private fun Reader(
     startup: ReaderStartup,
@@ -121,14 +143,18 @@ private fun Reader(
     controls: @Composable () -> Unit,
     signIn: () -> Unit,
 ) {
-    var selected by rememberSaveable {
-        mutableStateOf(member?.let { api.vault.get("open-post-" + it.id)?.toIntOrNull() })
+    val screens = rememberSaveableStateHolder()
+    var stack by rememberSaveable(stateSaver = screenSaver) {
+        val resumed = member?.let { api.vault.get("open-post-" + it.id)?.toIntOrNull() }
+        mutableStateOf(listOfNotNull(resumed?.let { ReaderScreen(post = it) }))
     }
-    var focusedComment by rememberSaveable { mutableStateOf<Int?>(null) }
+    val screen = stack.lastOrNull()
+    val selected = screen?.post
+    val focusedComment = screen?.comment
+    val overlay = screen?.overlay.orEmpty()
     var initialContext by remember { mutableStateOf<CommentContext?>(null) }
     var pendingVisit by rememberSaveable { mutableStateOf<Int?>(null) }
     var mode by rememberSaveable { mutableStateOf(if (member == null) "Popular" else "Home") }
-    var overlay by rememberSaveable { mutableStateOf("") }
     val menu = rememberDrawerState(DrawerValue.Closed)
     val navigation = rememberCoroutineScope()
     val preferences =
@@ -220,9 +246,31 @@ private fun Reader(
             loading = false
         }
     }
-    val close = {
-        member?.let { api.vault.put("open-post-" + it.id, null) }
-        selected = null
+    // Back returns to the list (including nested lists) that opened this post.
+    // Back to feed and a new feed selection deliberately drop the entire trail.
+    fun navigate(destination: ReaderScreen?, keep: Int = stack.size) {
+        if (screen != stack.lastOrNull()) return // discard a callback from a dismissed screen
+        val retained = stack.take(keep).takeLast(if (destination == null) 16 else 15)
+        stack.filterNot { it in retained }.forEach { screens.removeState(it.key) }
+        val pushed = destination?.copy(key = (stack.lastOrNull()?.key ?: 0) + 1)
+        val next = if (pushed == null) retained else retained + pushed
+        val resume = next.lastOrNull { it.post != null }?.post
+        if (member != null && resume != stack.lastOrNull { it.post != null }?.post)
+            api.vault.put("open-post-" + member.id, resume?.toString())
+        initialContext = null
+        pendingVisit = pushed?.post
+        stack = next
+    }
+    fun show(label: String) = navigate(ReaderScreen(overlay = label))
+    fun replace(destination: ReaderScreen) = navigate(destination, stack.lastIndex)
+    val back = {
+        if (screen != null) navigate(null, stack.lastIndex)
+    }
+    val close = { navigate(null, 0) }
+    val openFeedPost: (Int) -> Unit = { navigate(ReaderScreen(post = it, fromFeed = true), 0) }
+    val openPost: (Int) -> Unit = { navigate(ReaderScreen(post = it)) }
+    val openComment: (Int, Int) -> Unit = { post, comment ->
+        navigate(ReaderScreen(post = post, comment = comment))
     }
     var marking by remember(member) { mutableStateOf<Post?>(null) }
     var markingBusy by remember { mutableStateOf(false) }
@@ -259,87 +307,69 @@ private fun Reader(
         AlertDialog(onDismissRequest = { markingMessage = null }, text = { Text(message) },
             confirmButton = { TextButton({ markingMessage = null }) { Text("OK") } })
     }
-    BackHandler(selected != null) { close() }
-    val openPost: (Int) -> Unit = { id ->
-        focusedComment = null
-        initialContext = null
-        pendingVisit = id
-        member?.let { api.vault.put("open-post-" + it.id, id.toString()) }
-        selected = id
-        overlay = ""
-    }
+    BackHandler(enabled = screen != null, onBack = back)
     val voteTarget = LocalVoteReturn.current
     LaunchedEffect(voteTarget) {
-        if (voteTarget?.local == true) openPost(voteTarget.post)
+        if (voteTarget?.local == true) navigate(ReaderScreen(post = voteTarget.post), 0)
     }
-    val openComment: (Int, Int) -> Unit = { post, comment ->
-        openPost(post)
-        focusedComment = comment
-    }
-    if (overlay.isNotEmpty()) {
-        val back = {
-            overlay = if (overlay.startsWith("message-profile/") || overlay.startsWith("profile-chat/"))
-                "profile/" + overlay.substringAfter("/").substringBefore("/")
-            else if (overlay == "edit-profile" && member != null) "profile/" + member.name
-            else if (overlay.startsWith("community-search/")) "community/" + overlay.substringAfterLast("/")
-            else ""
-        }
-        BackHandler { back() }
+    if (screen != null && overlay.isNotEmpty()) {
         val dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
         val navigable = overlay.startsWith("profile/") || overlay.startsWith("community/") ||
-            overlay in listOf("inbox", "History", "Saved", "Search", "Communities", "elections")
+            overlay.startsWith("community-search/") || overlay in listOf("inbox", "History", "Saved", "Search", "Communities", "elections")
         val navigation = if (navigable && dispatcher != null)
             Modifier.readerSwipe(overlay, forward = true) { dispatcher.onBackPressed() }
         else Modifier
-        Column(navigation.fillMaxSize().safeDrawingPadding()) {
-            TextButton(onClick = back) { Text("Back") }
-            if (overlay == "inbox" && member != null) MemberInbox(api, member, openPost) { context ->
-                openComment(context.post.id, context.comment.id)
-                initialContext = context
-            }
-            else if (overlay == "edit-profile" && member != null) EditProfile(api, member, back)
-            else if (overlay == "elections") Elections(api)
-            else if (overlay == "Moderation" && member != null) Moderation(api)
-            else if (overlay == "Create community" && member != null)
-                FoundCommunity(api, member) { overlay = "community/$it" }
-            else if (overlay == "Verify email" && member != null) VerifyEmail(api, member)
-            else if (overlay == "Support") Support(api, member)
-            else if (overlay == "Submissions" && member != null) Submissions(api, openPost)
-            else if (overlay == "History") RecentlyViewed(api, member, openPost)
-            else if (overlay == "Saved") SavedPosts(api, votes, member, signIn, openPost)
-            else if (overlay == "Search" || overlay == "Communities" || overlay.startsWith("community-search/"))
-                Discovery(
-                    api,
-                    if (overlay.startsWith("community-search/")) "Search" else overlay,
-                    member,
-                    openPost,
-                    { overlay = "community/$it" },
-                    { overlay = "profile/$it" },
-                    openComment = openComment,
-                    scopeId = overlay.substringAfter("/").substringBefore("/").toIntOrNull(),
-                    scopeName = overlay.substringAfterLast("/"),
-                )
-            else if (overlay.startsWith("community/"))
-                CommunityPage(
-                    api,
-                    overlay.substringAfter("/"),
-                    member,
-                    openPost,
-                    { overlay = "Create post/" + it },
-                    { membershipRevision++ },
-                    { id -> overlay = "community-search/$id/" + overlay.substringAfter("/") },
-                )
-            else if (overlay.startsWith("Create post") && member != null)
-                CreatePost(api, member, overlay.substringAfter("/", ""), openPost, back)
-            else if (overlay.startsWith("message-profile/") && member != null) {
-                val recipient = overlay.substringAfter("/")
-                ComposeMessage(api, member, { overlay = "profile-chat/$recipient/$it" }, back, recipient)
-            } else if (overlay.startsWith("profile-chat/") && member != null) {
-                Conversation(api, member, overlay.substringAfterLast("/").toInt(), back)
-            } else {
-                val name = overlay.removePrefix("profile/")
-                Profile(api, name, member, openPost, openComment, { overlay = "edit-profile" }) {
-                    if (member == null) signIn() else overlay = "message-profile/$name"
+        screens.SaveableStateProvider(screen.key) {
+            Column(navigation.fillMaxSize().safeDrawingPadding()) {
+                TextButton(onClick = back) { Text("Back") }
+                if (overlay == "inbox" && member != null) MemberInbox(api, member, openPost) { context ->
+                    openComment(context.post.id, context.comment.id)
+                    initialContext = context
+                }
+                else if (overlay == "edit-profile" && member != null) EditProfile(api, member, back)
+                else if (overlay == "elections") Elections(api)
+                else if (overlay == "Moderation" && member != null) Moderation(api)
+                else if (overlay == "Create community" && member != null)
+                    FoundCommunity(api, member) { replace(ReaderScreen(overlay = "community/$it")) }
+                else if (overlay == "Verify email" && member != null) VerifyEmail(api, member)
+                else if (overlay == "Support") Support(api, member)
+                else if (overlay == "Submissions" && member != null) Submissions(api, openPost)
+                else if (overlay == "History") RecentlyViewed(api, member, openPost)
+                else if (overlay == "Saved") SavedPosts(api, votes, member, signIn, openPost)
+                else if (overlay == "Search" || overlay == "Communities" || overlay.startsWith("community-search/"))
+                    Discovery(
+                        api,
+                        if (overlay.startsWith("community-search/")) "Search" else overlay,
+                        member,
+                        openPost,
+                        { show("community/$it") },
+                        { show("profile/$it") },
+                        openComment = openComment,
+                        scopeId = overlay.substringAfter("/").substringBefore("/").toIntOrNull(),
+                        scopeName = overlay.substringAfterLast("/"),
+                    )
+                else if (overlay.startsWith("community/"))
+                    CommunityPage(
+                        api,
+                        overlay.substringAfter("/"),
+                        member,
+                        openPost,
+                        { show("Create post/" + it) },
+                        { membershipRevision++ },
+                        { id -> show("community-search/$id/" + overlay.substringAfter("/")) },
+                    )
+                else if (overlay.startsWith("Create post") && member != null)
+                    CreatePost(api, member, overlay.substringAfter("/", ""), { replace(ReaderScreen(post = it)) }, back)
+                else if (overlay.startsWith("message-profile/") && member != null) {
+                    val recipient = overlay.substringAfter("/")
+                    ComposeMessage(api, member, { replace(ReaderScreen(overlay = "profile-chat/$recipient/$it")) }, back, recipient)
+                } else if (overlay.startsWith("profile-chat/") && member != null) {
+                    Conversation(api, member, overlay.substringAfterLast("/").toInt(), back)
+                } else {
+                    val name = overlay.removePrefix("profile/")
+                    Profile(api, name, member, openPost, openComment, { show("edit-profile") }) {
+                        if (member == null) signIn() else show("message-profile/$name")
+                    }
                 }
             }
         }
@@ -388,7 +418,7 @@ private fun Reader(
                                         if (label == "Appearance") choosingAppearance = true
                                         else if (label == "Reader layout") choosingLayout = true
                                         else if (label == "Privacy Policy") links.openUri("https://anoncracy.com/privacy")
-                                        else overlay = label
+                                        else show(label)
                                     }
                                 },
                             )
@@ -468,18 +498,18 @@ private fun Reader(
                                 }
                                 Column(
                                     Modifier.fillMaxWidth()
-                                        .clickable { openPost(post.id) }
+                                        .clickable { openFeedPost(post.id) }
                                         .padding(16.dp)
                                 ) {
                                     Text(
                                         "a/" + post.community,
                                         modifier =
                                             Modifier.clickable {
-                                                overlay = "community/" + post.community
+                                                show("community/" + post.community)
                                             },
                                         color = MaterialTheme.colorScheme.primary,
                                     )
-                                    AuthorLink(post.author, post.authorIsModerator) { overlay = "profile/" + it }
+                                    AuthorLink(post.author, post.authorIsModerator) { show("profile/" + it) }
                                     Text(post.title, style = MaterialTheme.typography.titleMedium)
                                     if (post.sensitive) NsfwBadge()
                                     SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
@@ -520,11 +550,11 @@ private fun Reader(
                         }
                         if (member != null) {
                             Row {
-                                TextButton(onClick = { overlay = "inbox" }) { Text("Inbox") }
-                                TextButton(onClick = { overlay = "profile/" + member.name }) {
+                                TextButton(onClick = { show("inbox") }) { Text("Inbox") }
+                                TextButton(onClick = { show("profile/" + member.name) }) {
                                     Text("My profile")
                                 }
-                                TextButton(onClick = { overlay = "elections" }) { Text("Elections") }
+                                TextButton(onClick = { show("elections") }) { Text("Elections") }
                             }
                         }
                     }
@@ -532,26 +562,27 @@ private fun Reader(
                 selected?.let { id ->
                     if (wide) VerticalDivider()
                     val sequence = timeline.posts.filterNot(filters::hides)
-                    val current = sequence.indexOfFirst { it.id == id }
-                    key(id, focusedComment) {
+                    val current = if (screen.fromFeed) sequence.indexOfFirst { it.id == id } else -1
+                    screens.SaveableStateProvider(screen.key) {
                         CompositionLocalProvider(LocalMarkRequest provides { marking = it }) {
                         Thread(
                             api,
                             member,
                             id,
-                            Modifier.weight(if (wide) 1.25f else 1f).readerSwipe(id, forward = true, dismiss = true) { if (selected == id) close() },
+                            Modifier.weight(if (wide) 1.25f else 1f).readerSwipe(id, forward = true, dismiss = true) { back() },
                             close,
                             if (fitsTwoPanes) ({ choosingLayout = true }) else null,
                             signIn,
                             votes,
-                            { overlay = "profile/" + it },
+                            { show("profile/" + it) },
                             openPost,
+                            openFeedPost,
                             if (current > 0) sequence[current - 1].id else null,
                             if (current >= 0) sequence.getOrNull(current + 1)?.id else null,
                             focusedComment,
                             initialContext,
-                            { focusedComment = null },
-                            { comment -> focusedComment = comment },
+                            { replace(screen.copy(comment = null)) },
+                            { comment -> replace(screen.copy(comment = comment)) },
                             { visited ->
                                 initialContext = null
                                 if (pendingVisit == visited) {

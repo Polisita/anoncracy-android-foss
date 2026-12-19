@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
@@ -83,6 +84,7 @@ internal fun Thread(
     votes: VoteStore,
     profile: (String) -> Unit,
     openPost: (Int) -> Unit,
+    pagePost: (Int) -> Unit,
     previous: Int?,
     next: Int?,
     focusedId: Int?,
@@ -103,7 +105,9 @@ internal fun Thread(
     var sort by rememberSaveable { mutableStateOf("best") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
-    var collapsed by remember { mutableStateOf(setOf<Int>()) }
+    var collapsed by rememberSaveable(
+        stateSaver = listSaver<Set<Int>, Int>(save = { it.toList() }, restore = { it.toSet() }),
+    ) { mutableStateOf(emptySet()) }
     var editing by remember { mutableStateOf<Comment?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var loading by remember(id, attempt, sort) { mutableStateOf(false) }
@@ -308,12 +312,12 @@ internal fun Thread(
                     }
                     val pager = if (previous == null && next == null) Modifier else Modifier
                         .readerSwipe(id, forward = next != null, backward = previous != null) { back ->
-                            (if (back) previous else next)?.let(openPost)
+                            (if (back) previous else next)?.let(pagePost)
                         }
                         .semantics {
                             customActions = listOfNotNull(
-                                previous?.let { CustomAccessibilityAction("Previous post") { openPost(it); true } },
-                                next?.let { CustomAccessibilityAction("Next post") { openPost(it); true } },
+                                previous?.let { CustomAccessibilityAction("Previous post") { pagePost(it); true } },
+                                next?.let { CustomAccessibilityAction("Next post") { pagePost(it); true } },
                             )
                         }
                     Text(current.title, Modifier.fillMaxWidth().heightIn(min = 48.dp).then(pager),
