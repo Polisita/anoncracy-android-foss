@@ -1,0 +1,1 @@
+Search now checks your block list before showing people or suggestions. Posts you have hidden and search matches from those posts stay out of results.

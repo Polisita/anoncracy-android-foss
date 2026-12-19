@@ -210,6 +210,7 @@ internal fun Discovery(
     scopeId: Int? = null,
     scopeName: String = "",
 ) {
+    val filters = LocalFilters.current
     var scoped by rememberSaveable(scopeId) { mutableStateOf(scopeId != null) }
     var input by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
@@ -244,7 +245,7 @@ internal fun Discovery(
                         .map { "a/" to it.string("community_name") } +
                         found
                             .items("people")
-                            .filter { with(api) { it.visible(member.nsfw) } }
+                            .filter { filters.allowsSearch("People", it) && with(api) { it.visible(member.nsfw) } }
                             .map { "u/" to it.string("user_name") }
             } catch (e: CancellationException) {
                 throw e
@@ -347,7 +348,9 @@ internal fun Discovery(
                 favoriteCommunityIds =
                     if (directory && joined && order == "Favorites first") favorites.toSet()
                     else null,
-                filter = { with(api) { it.visible(member.nsfw) } },
+                filter = {
+                    (directory || filters.allowsSearch(category, it)) && with(api) { it.visible(member.nsfw) }
+                },
             ) { item ->
                 val kind = if (directory) "Communities" else category
                 val title =

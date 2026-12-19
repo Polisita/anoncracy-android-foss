@@ -18,6 +18,10 @@ internal class MemberFilters(private val api: PublicReader) {
 
     fun blocks(id: Int) = id in blocked
     fun hides(post: Post) = post.id in hidden || blocks(post.authorId)
+    fun allowsSearch(kind: String, row: JSONObject) = allowedSearchRow(
+        kind, row.optInt("user_id"), row.optInt("author_id"), row.optInt("post_id"),
+        ::blocks, hidden::contains,
+    )
 
     suspend fun refresh() {
         val start = revision
