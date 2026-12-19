@@ -3,6 +3,7 @@
 package com.anoncracy.android
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
@@ -40,11 +41,16 @@ private data class RowEntry(
     val parent: Int?,
     val depth: Int,
     val cursor: String?,
+    val branchRoot: Int? = null,
 )
 
-private fun rows(pages: Map<Int, Comments>, collapsed: Set<Int>): List<RowEntry> = buildList {
+private fun rows(
+    pages: Map<Int, Comments>,
+    collapsed: Set<Int>,
+    blocks: (Int) -> Boolean,
+): List<RowEntry> = buildList {
     val seen = mutableSetOf<Int>()
-    fun append(parent: Int?, depth: Int) {
+    fun append(parent: Int?, depth: Int, ancestor: Int?) {
         val page = pages[parent ?: 0]
         if (page == null) {
             add(RowEntry(null, parent, depth, null))
@@ -52,12 +58,17 @@ private fun rows(pages: Map<Int, Comments>, collapsed: Set<Int>): List<RowEntry>
         }
         for (c in page.comments) {
             if (!seen.add(c.id)) continue
-            add(RowEntry(c, parent, depth, null))
-            if (c.id !in collapsed && (c.hasReplies || pages[c.id] != null)) append(c.id, depth + 1)
+            val blocked = blocks(c.authorId)
+            val root = visibleThreadRoot(ancestor, c.id, c.visible && !blocked)
+            add(RowEntry(c, parent, depth, null, root))
+            // A blocked header is only a placeholder. Its previous collapsed state
+            // must never make replies unreachable after a filter change.
+            if ((blocked || c.id !in collapsed) && (c.hasReplies || pages[c.id] != null))
+                append(c.id, depth + 1, root)
         }
         if (page.next != null) add(RowEntry(null, parent, depth, page.next))
     }
-    append(null, 0)
+    append(null, 0, null)
 }
 
 @Composable
@@ -95,7 +106,12 @@ internal fun Thread(
     var collapsed by remember { mutableStateOf(setOf<Int>()) }
     var editing by remember { mutableStateOf<Comment?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember(id, attempt, sort) { mutableStateOf(false) }
+    var lastJump by remember(id, attempt, sort) { mutableStateOf<Int?>(null) }
+    var jumpTarget by remember(id, attempt, sort) { mutableStateOf<Int?>(null) }
+    var jumpAfterPage by remember(id, attempt, sort) { mutableStateOf(false) }
+    val usedCursors = remember(id, attempt, sort) { mutableSetOf<String>() }
+    val pageScope = key(id, attempt, sort) { rememberCoroutineScope() }
     var error by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf("") }
     val targetKey = "composer-${member?.id}-$id"
@@ -104,6 +120,46 @@ internal fun Thread(
     }
     val position = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val filters = LocalFilters.current
+    fun navigable(c: Comment) = c.visible && !filters.blocks(c.authorId)
+    LaunchedEffect(position, id, attempt, sort) {
+        position.interactionSource.interactions.collect { event ->
+            if (event is DragInteraction.Start) {
+                lastJump = null
+                jumpTarget = null
+                jumpAfterPage = false
+            }
+        }
+    }
+    // The button and the ordinary pagination row share one request gate. A sort
+    // change or refresh cancels the old scope before its response can be appended.
+    fun more(parent: Int?, cursor: String?, jump: Boolean = false) {
+        if (loading || jumpTarget != null) return
+        val k = parent ?: 0
+        if (pages[k]?.next != cursor) return
+        loading = true
+        jumpAfterPage = jump
+        pageScope.launch {
+            try {
+                val extra = api.more(id, parent, cursor, sort)
+                val existing = pages[k]?.comments.orEmpty()
+                val merged = (existing + extra.comments).distinctBy { it.id }
+                if (parent == null && cursor != null) usedCursors.add(cursor)
+                val next = extra.next?.takeIf { it.isNotBlank() && it != cursor && (parent != null || it !in usedCursors) }
+                pages = pages + (k to Comments(merged, next))
+                if (jumpAfterPage) {
+                    jumpTarget = merged.drop(existing.size).firstOrNull(::navigable)?.id
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice = "Replies couldn’t load. Try again."
+            } finally {
+                jumpAfterPage = false
+                loading = false
+            }
+        }
+    }
     fun open(parent: Int) {
         if (member == null) signIn()
         else {
@@ -161,7 +217,6 @@ internal fun Thread(
             Text(notice, Modifier.zIndex(1f).padding(horizontal = 16.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite })
         }
-        val filters = LocalFilters.current
         post?.let { current ->
             if (filters.hides(current)) {
                 Text("Discussion hidden")
@@ -177,11 +232,16 @@ internal fun Thread(
                 return@let
             }
             if (focusedId == null) PostGallery(api, current, galleryPage) { galleryPage = it }
-            val entries = rows(pages, collapsed)
-            val eligible = remember(pages, ancestors, filters, collapsed, showAncestors) {
-                (entries.mapNotNull { it.comment } + if (showAncestors) ancestors else emptyList())
-                    .filter { it.visible && it.id !in collapsed && !filters.blocks(it.authorId) }
-                    .mapTo(mutableSetOf()) { it.id }
+            val entries by remember(pages, collapsed, filters) {
+                derivedStateOf { rows(pages, collapsed, filters::blocks) }
+            }
+            val federatedSlot = current.federationPublishable && !filters.hides(current)
+            val eligible by remember(entries, ancestors, filters, collapsed, showAncestors) {
+                derivedStateOf {
+                    (entries.mapNotNull { it.comment } + if (showAncestors) ancestors else emptyList())
+                        .filter { it.id !in collapsed && navigable(it) }
+                        .mapTo(mutableSetOf()) { it.id }
+                }
             }
             val remoteViewer = LocalFederation.current.takeIf { it.enabled && current.federationPublishable }
                 ?.viewer?.takeIf { it.verifiedSession && it.id == member?.id }
@@ -300,7 +360,7 @@ internal fun Thread(
                     }
                     HorizontalDivider()
                 }
-                if (post?.let { it.federationPublishable && !filters.hides(it) } == true) {
+                if (federatedSlot) {
                     item(key = "federated-$id") { RemoteReplies(api, id, reload = attempt, embedded = embedded) }
                 }
                 items(
@@ -329,11 +389,7 @@ internal fun Thread(
                                 viewer = member,
                                 signIn = signIn,
                                 toggle = toggle,
-                                collapseThread = {
-                                    val root = entries.takeWhile { it != row }
-                                        .lastOrNull { it.depth == 0 && it.comment != null }?.comment
-                                    collapsed = collapsed + (if (row.depth == 0) c.id else root?.id ?: c.id)
-                                },
+                                collapseThread = { collapsed = collapsed + (row.branchRoot ?: c.id) },
                                 upvote = {
                                     val path = "comments/${c.id}/vote"
                                     if ((votes.results[path] ?: c.vote).direction == 1 || votes.busy[path] == true) false
@@ -372,31 +428,8 @@ internal fun Thread(
                             HorizontalDivider()
                         } else
                             TextButton(
-                                enabled = !loading,
-                                onClick = {
-                                    scope.launch {
-                                        loading = true
-                                        try {
-                                            val k = row.parent ?: 0
-                                            val extra = api.more(id, row.parent, row.cursor, sort)
-                                            pages =
-                                                pages +
-                                                    (k to
-                                                        Comments(
-                                                            (pages[k]?.comments.orEmpty() +
-                                                                    extra.comments)
-                                                                .distinctBy { it.id },
-                                                            extra.next,
-                                                        ))
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            notice = "Replies couldn’t load. Try again."
-                                        } finally {
-                                            loading = false
-                                        }
-                                    }
-                                },
+                                enabled = !loading && jumpTarget == null,
+                                onClick = { more(row.parent, row.cursor) },
                             ) {
                                 Text("More replies")
                             }
@@ -404,12 +437,32 @@ internal fun Thread(
                 }
             }
             }
-            if (focusedId == null && entries.any { it.depth == 0 && it.comment != null }) {
-                JumpControl {
-                    val nextRoot = entries.indices.firstOrNull {
-                        it + 1 > position.firstVisibleItemIndex && entries[it].depth == 0 && entries[it].comment != null
+            if (focusedId == null) {
+                val roots = remember(entries, federatedSlot) {
+                    ThreadRoots(entries.map { row ->
+                        row.branchRoot?.takeIf { it == row.comment?.id }
+                    }, federatedSlot)
+                }
+                // Page additions must enter the lazy column before we address their new indices.
+                LaunchedEffect(jumpTarget) {
+                    val wanted = jumpTarget ?: return@LaunchedEffect
+                    try {
+                        roots.position(wanted)?.let { index ->
+                            position.animateScrollToItem(index)
+                            lastJump = wanted
+                        }
+                    } finally {
+                        if (jumpTarget == wanted) jumpTarget = null
                     }
-                    scope.launch { position.animateScrollToItem(nextRoot?.plus(1) ?: 0) }
+                }
+                val next = roots.next(position.firstVisibleItemIndex, lastJump)
+                val cursor = pages[0]?.next?.takeIf { it.isNotBlank() }
+                if (next != null || cursor != null || jumpTarget != null) {
+                    JumpControl(enabled = !loading && jumpTarget == null) {
+                        if (loading || jumpTarget != null || position.isScrollInProgress) return@JumpControl
+                        if (next != null) jumpTarget = next
+                        else if (cursor != null) more(null, cursor, jump = true)
+                    }
                 }
             }
             }
@@ -455,7 +508,6 @@ internal fun Thread(
         target?.let { parent ->
             key(member.id, id, parent) {
                 // Resolve context against current visibility. Never store parent text in drafts.
-                val filters = LocalFilters.current
                 val source = post?.takeUnless { filters.hides(it) }
                 val reply = if (parent == 0 || source == null) null else pages.values.asSequence()
                     .flatMap { it.comments.asSequence() }
@@ -559,7 +611,25 @@ private fun Composer(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-            Box(Modifier.matchParentSize().clearAndSetSemantics {}.clickable(enabled = !busy) { close() })
+            // Only a short single-finger tap outside dismisses the editor. A long
+            // hold or drag across this full-screen backdrop must leave it open.
+            Box(Modifier.matchParentSize().clearAndSetSemantics {}.pointerInput(busy, close) {
+                if (!busy) awaitEachGesture {
+                    val start = awaitFirstDown()
+                    start.consume()
+                    while (true) {
+                        val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                        if (change.id != start.id || change.isConsumed ||
+                            change.uptimeMillis - start.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
+                            (change.position - start.position).getDistance() > viewConfiguration.touchSlop) break
+                        if (!change.pressed) {
+                            change.consume()
+                            close()
+                            break
+                        }
+                    }
+                }
+            })
             Surface(
                 Modifier.safeDrawingPadding().padding(8.dp).widthIn(max = 560.dp).fillMaxWidth(),
                 shape = MaterialTheme.shapes.extraLarge,
@@ -667,7 +737,7 @@ private fun Composer(
 }
 
 @Composable
-private fun JumpControl(jump: () -> Unit) {
+private fun JumpControl(enabled: Boolean, jump: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     val prefs = androidx.compose.ui.platform.LocalContext.current
         .getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE)
@@ -678,6 +748,7 @@ private fun JumpControl(jump: () -> Unit) {
         val w = (constraints.maxWidth - px).coerceAtLeast(1f)
         val h = (constraints.maxHeight - px).coerceAtLeast(1f)
         FilledTonalIconButton(
+            enabled = enabled,
             onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); jump() },
             modifier = Modifier.absoluteOffset { IntOffset((w*x).roundToInt(), (h*y).roundToInt()) }
                 .size(48.dp).semantics { contentDescription = "Next comment thread" }

@@ -2,7 +2,9 @@ package com.anoncracy.android
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.*
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.animate
@@ -131,22 +133,41 @@ internal fun PostGallery(api: PublicReader, post: Post, selected: Int, select: (
                                 )
                             }
                             .transformable(transformState, canPan = { scale > 1f })
-                            .pointerInput(photo.full, scale == 1f, pager.settledPage) {
+                            .pointerInput(photo.full, bounds, scale == 1f, pager.settledPage) {
                                 if (scale != 1f) return@pointerInput
                                 try {
                                     awaitEachGesture {
                                         val start = awaitFirstDown(requireUnconsumed = false)
+                                        // Match the iPhone touch gesture. Mouse and stylus retain distance-only dismissal.
+                                        val velocity = if (start.type == PointerType.Touch) VelocityTracker() else null
+                                        velocity?.addPosition(start.uptimeMillis, start.position)
+                                        var lastMove = start.uptimeMillis
                                         while (true) {
                                             val event = awaitPointerEvent()
                                             val change = event.changes.singleOrNull() ?: break
                                             if (change.id != start.id || change.isConsumed) break
                                             val delta = change.position - start.position
+                                            // Use the lift coordinate too. The last few pixels may reverse a pull.
+                                            if (change.uptimeMillis > lastMove) {
+                                                velocity?.addPosition(change.uptimeMillis, change.position)
+                                            }
                                             if (!change.pressed) {
-                                                if (tracking && delta.y > minOf(size.height * .23f, 128.dp.toPx())) {
+                                                val dismiss = dismissGalleryOnLift(
+                                                    tracking = tracking, zoomed = scale != 1f,
+                                                    horizontal = delta.x / density, down = delta.y / density,
+                                                    priorDown = pull / density, height = size.height / density,
+                                                    slop = viewConfiguration.touchSlop / density,
+                                                    velocity = velocity?.calculateVelocity()?.y?.div(density),
+                                                    elapsedMillis = change.uptimeMillis - start.uptimeMillis,
+                                                    sinceMoveMillis = change.uptimeMillis - lastMove,
+                                                )
+                                                if (dismiss) {
+                                                    change.consume()
                                                     select(-1)
                                                 }
                                                 break
                                             }
+                                            lastMove = change.uptimeMillis
                                             if (!tracking) {
                                                 if (delta.getDistance() < viewConfiguration.touchSlop) continue
                                                 if (delta.y < kotlin.math.abs(delta.x) * 1.4f) break
