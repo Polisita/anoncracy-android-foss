@@ -192,11 +192,11 @@ private fun RemoteContent(obj: JSONObject, comment: Boolean = false, card: Boole
                           gestures: Modifier = Modifier, after: @Composable () -> Unit = {}) {
     val title = obj.string("title")
     val body = obj.string("content")
-    val titleSpoiler = remember(title) { needsRemoteReveal(title) }
-    val guarded = remember(obj) {
-        titleSpoiler || needsRemoteReveal(body) || obj.optBoolean("is_spoiler") ||
-            obj.optBoolean("spoiler") || obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
+    val titleSpoiler = remember(obj) {
+        needsRemoteReveal(title) || obj.optBoolean("is_spoiler") || obj.optBoolean("spoiler") ||
+            obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
     }
+    val guarded = remember(obj) { titleSpoiler || needsRemoteReveal(body) }
     var revealed by remember(obj, card) { mutableStateOf(false) }
     if (!comment && (!titleSpoiler || revealed)) Text(title,
         style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
