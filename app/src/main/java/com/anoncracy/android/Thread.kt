@@ -8,7 +8,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.input.pointer.pointerInput
@@ -145,7 +144,6 @@ internal fun Thread(
     }
     var viewed by remember(post, member) { mutableStateOf(false) }
     val covered = post?.sensitive == true && member.nsfw != SensitiveChoice.Show && !viewed
-    val haptic = LocalHapticFeedback.current
     Column(modifier) {
         Row {
             TextButton(onClick = close) { Text("Back to feed") }
@@ -185,16 +183,27 @@ internal fun Thread(
                     .filter { it.visible && it.id !in collapsed && !filters.blocks(it.authorId) }
                     .mapTo(mutableSetOf()) { it.id }
             }
+            val remoteViewer = LocalFederation.current.takeIf { it.enabled && current.federationPublishable }
+                ?.viewer?.takeIf { it.verifiedSession && it.id == member?.id }
+            val embedded = remember(id, remoteViewer?.id) {
+                remoteViewer?.let { EmbeddedReply(api.vault, it.id, id) }
+            }?.takeIf { target == null && editing == null && !searching && galleryPage < 0 }
             val counts = discussionViews(api, id, member?.id, position, eligible,
-                galleryPage < 0 && !searching && editing == null && target == null && !sortMenu)
+                galleryPage < 0 && !searching && editing == null && target == null && !sortMenu &&
+                    embedded?.presenting != true)
             Box(Modifier.weight(1f)) {
             PullToRefreshBox(isRefreshing = loading && pages.isNotEmpty(), onRefresh = {
-                if (!loading) attempt++
+                if (!loading && embedded?.presenting != true) attempt++
             }, modifier = Modifier.fillMaxSize()) {
             val voteReturn = LocalVoteReturn.current
-            LaunchedEffect(voteReturn, current.id) {
-                if (voteReturn?.local == true && voteReturn.post == id && current.federationPublishable &&
-                    !filters.hides(current) && focusedId == null) position.scrollToItem(1)
+            LaunchedEffect(voteReturn, current.id, embedded) {
+                // A tall post can keep the lazy remote row off screen after process restart.
+                val returning = voteReturn?.local == true && voteReturn.post == id
+                if (current.federationPublishable && ((returning && focusedId == null) || embedded?.parent != null)) {
+                    val contextButton = if (focusedId != null && (ancestors.isNotEmpty() || nextParent != null)) 1 else 0
+                    val contextRows = if (focusedId != null && showAncestors) ancestors.size else 0
+                    position.scrollToItem(1 + contextButton + contextRows)
+                }
             }
             LazyColumn(Modifier.fillMaxSize(), state = position, contentPadding = PaddingValues(horizontal = 16.dp)) {
                 if (focusedId != null) {
@@ -292,7 +301,7 @@ internal fun Thread(
                     HorizontalDivider()
                 }
                 if (post?.let { it.federationPublishable && !filters.hides(it) } == true) {
-                    item(key = "federated-$id") { RemoteReplies(api, id, reload = attempt) }
+                    item(key = "federated-$id") { RemoteReplies(api, id, reload = attempt, embedded = embedded) }
                 }
                 items(
                     entries,
@@ -310,44 +319,38 @@ internal fun Thread(
                             return@items
                         }
                         if (c != null) {
-                            Row(
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                            ) {
+                            val folded = c.id in collapsed
+                            val toggle = {
+                                collapsed = if (c.id in collapsed) collapsed - c.id else collapsed + c.id
+                            }
+                            val gestures = commentGestures(
+                                collapsed = folded,
+                                readable = c.visible,
+                                viewer = member,
+                                signIn = signIn,
+                                toggle = toggle,
+                                collapseThread = {
+                                    val root = entries.takeWhile { it != row }
+                                        .lastOrNull { it.depth == 0 && it.comment != null }?.comment
+                                    collapsed = collapsed + (if (row.depth == 0) c.id else root?.id ?: c.id)
+                                },
+                                upvote = {
+                                    val path = "comments/${c.id}/vote"
+                                    if ((votes.results[path] ?: c.vote).direction == 1 || votes.busy[path] == true) false
+                                    else {
+                                        scope.launch { votes.cast(path, c.vote, 1, toggle = false) }
+                                        true
+                                    }
+                                },
+                            )
+                            Row(gestures.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (c.author.isBlank()) Text("Comment")
                                 else AuthorLink(c.author, c.authorIsModerator, profile)
-                                if (c.id in collapsed || c.hasReplies || pages[c.id] != null)
-                                    TextButton(
-                                        onClick = {
-                                            collapsed =
-                                                if (c.id in collapsed) collapsed - c.id
-                                                else collapsed + c.id
-                                        }
-                                    ) {
-                                        Text(if (c.id in collapsed) "Expand" else "Collapse")
-                                    }
+                                if (folded || c.hasReplies || pages[c.id] != null)
+                                    TextButton(onClick = toggle) { Text(if (folded) "Expand" else "Collapse") }
                             }
-                            if (c.id !in collapsed) {
-                                Text(c.body, Modifier.fillMaxWidth().combinedClickable(
-                                    onClickLabel = "Collapse comment",
-                                    onClick = { collapsed = collapsed + c.id },
-                                    onDoubleClick = if (!c.visible || (member != null && !member.canVoteHere())) null else ({
-                                        if (member == null) signIn()
-                                        else {
-                                            val path = "comments/${c.id}/vote"
-                                            if ((votes.results[path] ?: c.vote).direction != 1 && votes.busy[path] != true) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                scope.launch { votes.cast(path, c.vote, 1, toggle = false) }
-                                            }
-                                        }
-                                    }),
-                                    onLongClickLabel = "Collapse thread",
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        val root = entries.takeWhile { it != row }
-                                            .lastOrNull { it.depth == 0 && it.comment != null }?.comment
-                                        collapsed = collapsed + (if (row.depth == 0) c.id else root?.id ?: c.id)
-                                    },
-                                ).padding(vertical = 6.dp))
+                            if (!folded) {
+                                Text(c.body, gestures.padding(vertical = 6.dp))
                                 ViewCount(counts[c.id])
                                 Row(
                                     modifier = Modifier.readerActionScroll(),

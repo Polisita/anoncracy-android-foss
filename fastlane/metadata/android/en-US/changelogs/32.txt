@@ -1,0 +1,1 @@
+Tap a comment header to collapse the thread. Double tap to upvote. Replies to a Fediverse comment on a local post open in their own editor, so a swipe or refresh won’t interrupt your draft. Invalid community links now show an error.

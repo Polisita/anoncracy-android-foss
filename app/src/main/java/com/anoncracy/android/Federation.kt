@@ -1,11 +1,10 @@
 package com.anoncracy.android
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -86,7 +85,11 @@ internal fun FederationSession(api: PublicReader, member: Member?, content: @Com
     }
 }
 
-private fun JSONObject.safeRemote() = optInt("id") > 0 && !optBoolean("sensitive", true) &&
+private fun JSONObject.readableRemote() = optInt("id") > 0 && !optBoolean("sensitive", true) &&
+    !optBoolean("is_deleted") && !optBoolean("deleted") && !optBoolean("held") &&
+    !optBoolean("is_filtered") && !optBoolean("removed_by_site")
+
+private fun JSONObject.safeRemote() = readableRemote() &&
     optJSONObject("group")?.optBoolean("sensitive", true) == false && string("canonical_url").isNotBlank()
 
 internal data class FeedEntry<T>(val local: T?, val remote: JSONObject?)
@@ -187,21 +190,20 @@ private fun FederationCounts(obj: JSONObject) {
 
 // Never mount spoiler text, alt text, media or link actions before reveal.
 // Keep separate reveal states for feed, discussion and each remote reply.
+private class RemoteDisclosure(obj: JSONObject) {
+    val coversTitle = needsRemoteReveal(obj.string("title")) || obj.optBoolean("is_spoiler") ||
+        obj.optBoolean("spoiler") || obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
+    var hidden by mutableStateOf(coversTitle || needsRemoteReveal(obj.string("content")))
+}
+
 @Composable
-private fun RemoteContent(obj: JSONObject, comment: Boolean = false, card: Boolean = false,
-                          gestures: Modifier = Modifier, after: @Composable () -> Unit = {}) {
-    val title = obj.string("title")
+private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment: Boolean = false,
+                          card: Boolean = false, gestures: Modifier = Modifier, after: @Composable () -> Unit = {}) {
     val body = obj.string("content")
-    val titleSpoiler = remember(obj) {
-        needsRemoteReveal(title) || obj.optBoolean("is_spoiler") || obj.optBoolean("spoiler") ||
-            obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
-    }
-    val guarded = remember(obj) { titleSpoiler || needsRemoteReveal(body) }
-    var revealed by remember(obj, card) { mutableStateOf(false) }
-    if (!comment && (!titleSpoiler || revealed)) Text(title,
+    if (!comment && (!disclosure.coversTitle || !disclosure.hidden)) Text(obj.string("title"),
         style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
-    if (guarded && !revealed) {
-        TextButton({ revealed = true }) { Text("Reveal spoiler") }
+    if (disclosure.hidden) {
+        TextButton({ disclosure.hidden = false }) { Text("Reveal spoiler") }
         return
     }
     if (body.isNotBlank()) Text(body, gestures, maxLines = if (card) 3 else Int.MAX_VALUE)
@@ -214,9 +216,10 @@ internal fun RemoteCard(post: JSONObject) {
     val open = LocalOpenRemote.current
     Column(Modifier.fillMaxWidth().clickable { open(post.getInt("id")) }.padding(16.dp)) {
         RemoteHeading(post)
-        RemoteContent(post, card = true)
+        val disclosure = remember(post) { RemoteDisclosure(post) }
+        RemoteContent(post, disclosure, card = true)
         FederationCounts(post)
-        if (LocalFederation.current.viewer == null) GuestVotes(null, VoteDestination(post.getInt("id"), null, false))
+        if (!disclosure.hidden && LocalFederation.current.viewer == null) GuestVotes(null, VoteDestination(post.getInt("id"), null, false))
     }
     HorizontalDivider()
 }
@@ -249,9 +252,30 @@ private fun RemoteHeading(obj: JSONObject) {
 
 private data class RemoteCollapse(val collapsed: Boolean, val toggle: () -> Unit, val branch: () -> Unit)
 
+// Persist only the editor destination. Text remains in the existing encrypted,
+// account + origin + post + remote comment draft, separate from native replies.
+internal class EmbeddedReply(private val vault: Vault, viewer: Int, post: Int) {
+    private val key = "fed-active-local-$viewer-$post"
+    var presenting by mutableStateOf(false)
+    var parent by mutableStateOf(vault.get(key)?.toIntOrNull()?.takeIf { it > 0 })
+        private set
+
+    fun open(id: Int) {
+        vault.put(key, id.toString())
+        parent = id
+    }
+
+    fun close(id: Int) {
+        if (parent != id) return
+        if (vault.get(key) == id.toString()) vault.put(key, null)
+        parent = null
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, reload: Int = 0) {
+internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, reload: Int = 0,
+                           embedded: EmbeddedReply? = null) {
     if (!LocalFederation.current.enabled) return
     val base = if (local) "federation/local/posts/$id" else "federation/threads/$id"
     val focus = LocalVoteReturn.current?.takeIf { it.local == local && it.post == id }?.comment
@@ -275,7 +299,7 @@ internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, re
     val data = doc ?: return
     val parents = remember(data) {
         data.items(if (local) "items" else "comments")
-            .filter { it.optInt("id") > 0 && !it.optBoolean("sensitive", true) }.distinctBy { it.getInt("id") }
+            .filter { it.readableRemote() }.distinctBy { it.getInt("id") }
             .associateBy { it.getInt("id") }
     }
     val branches = remember(parents) { RemoteBranches(parents.mapValues { it.value.optInt("parent_id") }) }
@@ -285,13 +309,18 @@ internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, re
         toggle = { collapsed = if (comment in collapsed) collapsed - comment else collapsed + comment },
         branch = { collapsed = collapsed + branches.root(comment) })
     if (local) {
+        val active = embedded?.parent
+        LaunchedEffect(data, active) {
+            if (active != null && active !in parents) embedded?.close(active)
+        }
         if (comments.isNotEmpty() && LocalFederation.current.viewer.canVoteHere())
             Text("Voting on these replies shares your fediverse address with the other server.",
                 style = MaterialTheme.typography.bodySmall)
         comments.forEach { c ->
             key(c.getInt("id")) {
-                LocalReply(focus == c.getInt("id")) {
-                    RemoteObject(api, c, base, collapseFor(c.getInt("id")), parents[c.optInt("parent_id")]) { refresh++ }
+                LocalReply((active ?: focus) == c.getInt("id")) {
+                    RemoteObject(api, c, base, collapseFor(c.getInt("id")), parents[c.optInt("parent_id")],
+                        embedded = embedded) { refresh++ }
                 }
             }
         }
@@ -319,7 +348,8 @@ internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, re
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, collapse: RemoteCollapse? = null,
-                         parent: JSONObject? = null, jump: (() -> Unit)? = null, refresh: () -> Unit) {
+                         parent: JSONObject? = null, jump: (() -> Unit)? = null,
+                         embedded: EmbeddedReply? = null, refresh: () -> Unit) {
     val viewer = LocalFederation.current.viewer
     val id = obj.getInt("id")
     val comment = collapse != null
@@ -327,15 +357,21 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
     val draftKey = remoteDraftKey(viewer?.id ?: 0, base, target.comment)
     val writes = LocalWrites.current
     val login = LocalVoteLogin.current
-    val haptic = LocalHapticFeedback.current
-    var draft by remember(draftKey) { mutableStateOf("") }
-    var replying by remember(draftKey) { mutableStateOf(false) }
+    val disclosure = remember(obj, collapse?.collapsed) { RemoteDisclosure(obj) }
+    var inlineReply by remember(draftKey) { mutableStateOf(false) }
+    val replying = if (embedded == null) inlineReply else embedded.parent == id && !disclosure.hidden
+    var draft by remember(draftKey, replying) {
+        mutableStateOf(if (replying) api.vault.get(draftKey).orEmpty() else "")
+    }
+    fun closeReply() {
+        if (embedded == null) inlineReply = false else embedded.close(id)
+    }
     var failed by remember(draftKey) { mutableStateOf(false) }
     var userVote by remember(obj) { mutableIntStateOf(obj.optInt("user_vote")) }
     val busy = writes.pending[draftKey] == true
     fun send(vote: Int?, toggle: Boolean = true) {
         if (writes.pending[draftKey] == true || viewer?.verifiedSession != true ||
-            (vote != null && (!viewer.canVoteHere() || (!toggle && userVote == vote)))) return
+            (vote != null && (disclosure.hidden || !viewer.canVoteHere() || (!toggle && userVote == vote)))) return
         writes.pending[draftKey] = true
         failed = false
         writes.scope.launch {
@@ -346,7 +382,7 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
                     if (comment) body.put("parent_id", id)
                     api.call("$base/replies", body = body)
                     if (api.vault.get(draftKey) == sent) api.vault.put(draftKey, null)
-                    replying = false
+                    closeReply()
                     draft = ""
                 } else {
                     val path = if (comment) "federation/comments/$id" else base
@@ -373,29 +409,32 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
                 color = if (link) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = if (link) Modifier.clickable { jump?.invoke() }.padding(vertical = 6.dp) else Modifier)
         }
-        RemoteHeading(obj)
+        val gestures = if (collapse == null) Modifier else commentGestures(
+            collapsed = collapse.collapsed,
+            readable = !disclosure.hidden,
+            viewer = viewer,
+            signIn = { login(target) },
+            toggle = collapse.toggle,
+            collapseThread = collapse.branch,
+            upvote = {
+                if (busy || userVote == 1) false
+                else {
+                    send(1, toggle = false)
+                    true
+                }
+            },
+        )
+        if (collapse == null) RemoteHeading(obj)
+        else Column(gestures.heightIn(min = 36.dp), verticalArrangement = Arrangement.Center) {
+            RemoteHeading(obj)
+        }
         if (collapse?.collapsed == true) {
             TextButton(collapse.toggle) { Text("Expand") }
             HorizontalDivider()
             return@Column
         }
-        val gestures = if (collapse == null) Modifier else Modifier.fillMaxWidth().combinedClickable(
-            onClickLabel = "Collapse comment",
-            onClick = collapse.toggle,
-            onLongClickLabel = "Collapse thread",
-            onLongClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                collapse.branch()
-            },
-            onDoubleClick = if (viewer != null && !viewer.canVoteHere()) null else ({
-                if (viewer == null) login(target)
-                else if (!busy && userVote != 1) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    send(1, toggle = false)
-                }
-            }),
-        ).padding(vertical = 6.dp)
-        RemoteContent(obj, comment = comment, gestures = gestures) {
+        RemoteContent(obj, disclosure, comment = comment,
+            gestures = if (comment) gestures.padding(vertical = 6.dp) else Modifier) {
             if (!comment) originalDiscussion(obj.string("canonical_url"))?.let { destination ->
                 val links = androidx.compose.ui.platform.LocalUriHandler.current
                 var unavailable by remember(destination) { mutableStateOf(false) }
@@ -412,25 +451,53 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
         }
         if (!comment) FederationCounts(obj)
         else obj.sourceLabel()?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-        if (viewer == null) GuestVotes(obj.optInt("score").takeIf { comment }, target)
+        if (!disclosure.hidden && viewer == null) GuestVotes(obj.optInt("score").takeIf { comment }, target)
         Row(Modifier.readerActionScroll(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            if (viewer.canVoteHere()) TextButton({ send(1) }, enabled = !busy) { Text(if (userVote == 1) "Undo ↑" else "Upvote") }
-            if (viewer.canVoteHere()) Text(obj.optInt("score").toString())
-            if (viewer.canVoteHere()) TextButton({ send(-1) }, enabled = !busy) { Text(if (userVote == -1) "Undo ↓" else "Downvote") }
-            if (viewer?.verifiedSession == true) TextButton({
-                if (!replying) draft = api.vault.get(draftKey).orEmpty()
-                replying = !replying
+            if (!disclosure.hidden && viewer.canVoteHere()) {
+                TextButton({ send(1) }, enabled = !busy) { Text(if (userVote == 1) "Undo ↑" else "Upvote") }
+                Text(obj.optInt("score").toString())
+                TextButton({ send(-1) }, enabled = !busy) { Text(if (userVote == -1) "Undo ↓" else "Downvote") }
+            }
+            if (viewer?.verifiedSession == true && (embedded == null || !disclosure.hidden)) TextButton({
+                if (replying) closeReply()
+                else if (embedded != null) embedded.open(id)
+                else inlineReply = true
             }, enabled = !busy) { Text(if (replying) "Close reply" else "Reply") }
         }
         if (replying && viewer?.verifiedSession == true) {
-            RetentionNotice()
-            OutlinedTextField(draft, {
-                api.vault.put(draftKey, it.ifEmpty { null })
-                draft = it
-            }, enabled = !busy, label = { Text("Public reply") }, modifier = Modifier.fillMaxWidth())
-            TextButton({ send(null) }, enabled = !busy && draft.isNotBlank()) { Text("Post reply") }
-        }
-        if (failed) Text("Couldn’t send. Please try again.")
+            val editor: @Composable () -> Unit = {
+                RetentionNotice()
+                OutlinedTextField(draft, {
+                    api.vault.put(draftKey, it.ifEmpty { null })
+                    draft = it
+                }, enabled = !busy, label = { Text("Public reply") }, modifier = Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (embedded != null) TextButton({ closeReply() }, enabled = !busy) { Text("Close reply") }
+                    TextButton({ send(null) }, enabled = !busy && draft.isNotBlank()) { Text("Post reply") }
+                }
+                if (failed) Text("Couldn’t send. Please try again.")
+            }
+            if (embedded == null) editor()
+            else {
+                // A dialog owns back, horizontal gestures and vertical scrolling,
+                // so the local reader cannot dismiss, refresh or collapse underneath.
+                DisposableEffect(embedded) {
+                    embedded.presenting = true
+                    onDispose { embedded.presenting = false }
+                }
+                Dialog(onDismissRequest = { if (!busy) closeReply() },
+                    properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = !busy)) {
+                    Surface(shape = MaterialTheme.shapes.large) {
+                        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                            val author = obj.optJSONObject("author")?.string("handle").orEmpty()
+                            Text(if (author.isBlank()) "Reply to Fediverse comment" else "Replying to $author",
+                                style = MaterialTheme.typography.titleMedium)
+                            editor()
+                        }
+                    }
+                }
+            }
+        } else if (failed) Text("Couldn’t send. Please try again.")
         HorizontalDivider()
     }
 }

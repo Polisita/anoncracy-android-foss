@@ -448,6 +448,14 @@ internal fun Discovery(
     }
 }
 
+// JSONObject.getInt can throw, truncate decimals or wrap oversized values.
+// A malformed identity must never be used for scoped feeds or follow requests.
+private fun JSONObject.communityIdentity(): Int? = when (val value = opt("community_id")) {
+    is Int -> value.takeIf { it > 0 }
+    is Long -> value.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+    else -> null
+}
+
 @Composable
 internal fun CommunityPage(
     api: PublicReader,
@@ -461,7 +469,11 @@ internal fun CommunityPage(
     if (!name.matches(Regex("[A-Za-z0-9_-]+"))) return
     DataPage(api, "communities/by-name/$name") { initial ->
         var data by remember(initial) { mutableStateOf(initial) }
-        val id = data.getInt("community_id")
+        val id = data.communityIdentity()
+        if (id == null || id != initial.communityIdentity()) {
+            Text("Couldn’t load this community. Go back and try again.", Modifier.padding(16.dp))
+            return@DataPage
+        }
         if (data.isMature()) {
             if (member.nsfw == SensitiveChoice.Hide) {
                 Text("Hidden by your content settings")
