@@ -172,7 +172,7 @@ internal fun MemberInbox(api: PublicReader, member: Member, openPost: (Int) -> U
                                 try {
                                     val link = DiscussionDestination.fromPath(notice.string("path"))
                                     val post = link?.post ?: context?.optJSONObject("subject")?.optInt("post_id")?.takeIf { it > 0 }
-                                    val target = link?.comment?.let { api.commentContext(post, it) }
+                                    val target = link?.comment?.let { api.commentContext(post, it, member) }
                                     if (!read) {
                                         api.call(
                                             "inbox/" + notice.getInt("id") + "/read",

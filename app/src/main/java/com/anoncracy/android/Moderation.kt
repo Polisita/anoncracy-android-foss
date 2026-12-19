@@ -26,7 +26,11 @@ private val queues =
         "Team log" to "team-log",
     )
 
+private fun JSONObject.hasMaturePreview() = isMature() || optJSONObject("preview")?.isMature() == true
+
+@Composable
 private fun JSONObject.heading(tab: String): String {
+    if (hasMaturePreview() && LocalSensitiveChoice.current == SensitiveChoice.Hide) return "NSFW preview hidden"
     val preview = optJSONObject("preview")
     return preview
         ?.string("title")
@@ -177,6 +181,7 @@ private fun Queue(
     LazyColumn {
         items(rows) { r ->
             Column(Modifier.fillMaxWidth().clickable { select(r) }.padding(vertical = 12.dp)) {
+                if (r.hasMaturePreview()) NsfwBadge()
                 Text(r.heading(tab), style = MaterialTheme.typography.titleMedium)
                 if (tab == "Reports") Text("${r.optInt("report_count")} reports")
                 else Text(r.string("reason").ifBlank { r.string("created_at") })
@@ -218,11 +223,12 @@ private fun Review(
     val scope = rememberCoroutineScope()
     Column(Modifier.verticalScroll(rememberScrollState())) {
         Text(row.heading(tab), style = MaterialTheme.typography.titleLarge)
-        if (
-            preview?.optBoolean("is_sensitive") == true || preview?.optBoolean("is_spoiler") == true
-        )
+        if (row.hasMaturePreview()) NsfwBadge()
+        if (preview?.optBoolean("is_spoiler") == true || preview?.optBoolean("spoiler_by_mod") == true)
             Text("Preview hidden")
-        else preview?.string("excerpt")?.let { Text(it) }
+        else if (preview != null) SensitiveBody(api, row, row.hasMaturePreview(), preview.string("excerpt")) {
+            Text(preview.string("excerpt"))
+        }
         val reasons = row.optJSONArray("reasons")
         if (reasons != null) for (i in 0 until reasons.length()) Text(reasons.getString(i))
         listOf("rule", "reason", "kind", "expires_at", "created_at").forEach { field ->
@@ -439,6 +445,7 @@ private val flags =
         "allow_crossposts_out" to "Outgoing crossposts",
         "require_post_flair" to "Require flair",
         "is_sensitive" to "Mature community",
+        "federation_enabled" to "Enable two-way federation",
         "public_post_views" to "Show post views publicly",
     )
 
@@ -450,7 +457,9 @@ private fun CommunityFlags(api: PublicReader, id: Int, denied: () -> Unit) {
         val editable = doc.optBoolean("can_edit")
         Column(Modifier.verticalScroll(rememberScrollState())) {
             val supportsViews by produceState(false, api, id) { value = api.supportsViews() }
+            val capable = LocalFederation.current.enabled && doc.optBoolean("federation_available")
             flags.forEach { (key, title) ->
+                if (key == "federation_enabled" && !capable) return@forEach
                 if (key == "public_post_views" && !supportsViews) return@forEach
                 val camel =
                     key.split("_").let {
@@ -464,7 +473,7 @@ private fun CommunityFlags(api: PublicReader, id: Int, denied: () -> Unit) {
                         key,
                         current.optBoolean(
                             camel,
-                            key !in listOf("is_sensitive", "require_post_flair", "public_post_views"),
+                            key !in listOf("is_sensitive", "require_post_flair", "public_post_views", "federation_enabled"),
                         ),
                     )
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -475,9 +484,14 @@ private fun CommunityFlags(api: PublicReader, id: Int, denied: () -> Unit) {
                     )
                     Text(title)
                 }
+                if (key == "federation_enabled") {
+                    Text("Other servers can join new public discussions. Only verified Anoncracy accounts can vote. Elections stay local.")
+                    RetentionNotice()
+                    if (editable && initial && changes[key] != false) FederationSources(api, id)
+                }
             }
             TextButton(
-                enabled = editable && changes.isNotEmpty(),
+                enabled = editable && changes.isNotEmpty() && (capable || "federation_enabled" !in changes),
                 onClick = {
                     save(
                         JSONObject(changes.toMap())

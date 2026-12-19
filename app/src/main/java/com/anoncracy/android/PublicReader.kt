@@ -5,6 +5,7 @@ import coil.ImageLoader
 import coil.request.CachePolicy
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -40,15 +41,22 @@ internal data class Post(
     val article: ArticleLink?,
     val poll: JSONObject?,
     val reactions: JSONObject?,
+    val commentCount: Int = 0,
+    val createdAt: String = "",
+    val federationPublishable: Boolean = false,
+    val deleted: Boolean = false,
+    val markedByModerator: Boolean = false,
 )
 
-internal data class FeedPage(val posts: List<Post>, val next: String?, val sort: String)
+internal data class FeedPage(val posts: List<Post>, val next: String?, val sort: String, val rawCount: Int, val lastDate: String)
 
 internal data class Member(
     val id: Int,
     val name: String,
     val verifiedSession: Boolean,
     val emailVerified: Boolean,
+    val siteAdmin: Boolean = false,
+    val sensitiveChoice: SensitiveChoice = SensitiveChoice.Hide,
 )
 
 internal data class Comment(
@@ -83,6 +91,13 @@ internal class PublicReader(context: Context, base: String) {
     private val client =
         OkHttpClient.Builder()
             .cookieJar(jar)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val url = request.url
+                val api = url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port &&
+                    url.encodedPath.startsWith("/api/v1/")
+                chain.proceed(if (api) request.newBuilder().header("X-Anoncracy-Federation", "1").build() else request)
+            }
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -99,6 +114,7 @@ internal class PublicReader(context: Context, base: String) {
         body: JSONObject? = null,
         method: String = "POST",
         arrayResponse: Boolean = false,
+        emptyPost: Boolean = false,
     ): JSONObject =
         withContext(Dispatchers.IO) {
             val url =
@@ -109,14 +125,14 @@ internal class PublicReader(context: Context, base: String) {
                     .build()
             val request = Request.Builder().url(url).header("Accept", "application/json")
             if (path == "posts" && body != null) request.header("Prefer", "respond-async")
-            if (body != null) {
+            if (body != null || emptyPost) {
                 request.header("Origin", origin.toString().trimEnd('/'))
                 jar.loadForRequest(url)
                     .find { it.name == "csrf_token" }
                     ?.let { request.header("X-CSRF-Token", it.value) }
                 request.method(
                     method,
-                    body.toString().toRequestBody("application/json".toMediaType()),
+                    body?.toString()?.toRequestBody("application/json".toMediaType()) ?: ByteArray(0).toRequestBody(),
                 )
             }
             client.newCall(request.build()).execute().use {
@@ -126,6 +142,23 @@ internal class PublicReader(context: Context, base: String) {
                 else if (data.isBlank()) JSONObject() else JSONObject(data)
             }
         }
+
+    suspend fun markNSFW(member: Member, post: Post): String {
+        require(member.canMarkNSFW(post))
+        val seats = call("me/moderating", arrayResponse = true).getJSONArray("items").objects()
+        val moderates = seats.map { it.getInt("community_id") }.contains(post.communityId)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val result = if (moderates) call(
+            "communities/${post.communityId}/mod/posts/${post.id}/marks",
+            body = JSONObject().put("is_sensitive", true), method = "PUT"
+        ) else call("site/content/post/${post.id}/nsfw", emptyPost = true)
+        require(result.getInt("post_id") == post.id)
+        val message = result.text("message").takeIf { it.isNotBlank() }
+        if (moderates && result.optBoolean("held")) return message ?: "Held for moderation. The mark is pending."
+        require(result.getBoolean("is_sensitive"))
+        return message ?: if (moderates && result.optJSONArray("changed")?.length() == 0)
+            "This post is already marked NSFW." else "Post marked NSFW."
+    }
 
     suspend fun uploadImage(
         context: Context,
@@ -206,6 +239,8 @@ internal class PublicReader(context: Context, base: String) {
             getString("user_name"),
             optJSONObject("second_factor")?.optBoolean("session_verified", true) != false,
             optBoolean("is_verified"),
+            optBoolean("is_site_admin"),
+            sensitiveChoice(),
         )
 
     suspend fun restore() = call("auth/me").member()
@@ -250,19 +285,17 @@ internal class PublicReader(context: Context, base: String) {
 
     private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
-    internal fun JSONObject.visible() =
+    internal fun JSONObject.visible(choice: SensitiveChoice = SensitiveChoice.Hide) =
         listOf(
                 "is_deleted",
                 "is_filtered",
                 "held",
                 "removed_by_site",
-                "is_sensitive",
                 "is_spoiler",
-                "sensitive_by_mod",
                 "spoiler_by_mod",
             )
             .none { optBoolean(it) } &&
-            optJSONObject("community")?.optBoolean("is_sensitive") != true
+            (choice != SensitiveChoice.Hide || !isMature())
 
     fun imagePreview(raw: String): String? = media(raw)
 
@@ -302,7 +335,7 @@ internal class PublicReader(context: Context, base: String) {
             }
         val article = articleLink()
         val metadata = optJSONObject("link")
-        val preview = if (article?.ready == true && !optBoolean("is_sensitive") && !optBoolean("is_spoiler")) {
+        val preview = if (article?.ready == true && !optBoolean("is_spoiler")) {
             val path = metadata?.string("image_url").orEmpty().ifBlank {
                 metadata?.optJSONObject("embed")?.string("poster_url").orEmpty()
             }
@@ -311,26 +344,41 @@ internal class PublicReader(context: Context, base: String) {
         return Post(
             getInt("post_id"),
             optJSONObject("community")?.text("community_name").orEmpty(),
-            optJSONObject("community")?.optInt("community_id") ?: 0,
+            optInt("community_id", optJSONObject("community")?.optInt("community_id") ?: 0),
             optInt("author_id"),
             optBoolean("viewer_is_author"),
-            optBoolean("is_sensitive"),
+            isMature(),
             !visible(),
             getString("title"),
             text("content").ifBlank { text("excerpt_plain") },
             photos.ifEmpty { listOfNotNull(preview) },
             if (optBoolean("is_anonymous")) ""
             else optJSONObject("author")?.text("user_name").orEmpty(),
-            visible() && !optBoolean("is_anonymous") && optBoolean("author_is_moderator"),
+            visible(SensitiveChoice.Show) && !optBoolean("is_anonymous") && optBoolean("author_is_moderator"),
             vote(),
             optBoolean("is_bookmarked"),
             article,
             optJSONObject("poll"),
             optJSONObject("reactions"),
+            optInt("comment_count"),
+            text("created_at"),
+            visible() && !optBoolean("is_sensitive") && optBoolean("federation_publishable"),
+            optBoolean("is_deleted"), optBoolean("sensitive_by_mod"),
         )
     }
 
-    suspend fun feed(cursor: String?, mode: String, effectiveSort: String?, previous: List<Post>): FeedPage {
+    // The startup request overlaps session restore. Decode rows only when that session is known.
+    inner class FeedResponse(private val page: JSONObject, private val fallback: String) {
+        fun forViewer(member: Member?) = FeedPage(
+            page.getJSONArray("items").objects().filter { it.visible(member.nsfw) }.map { it.post() },
+            page.text("next_cursor").ifBlank { null },
+            page.text("sort").ifBlank { fallback },
+            page.getJSONArray("items").length(),
+            page.items().lastOrNull()?.string("created_at").orEmpty(),
+        )
+    }
+
+    suspend fun feed(cursor: String?, mode: String, effectiveSort: String?, previous: List<Post>): FeedResponse {
         val fallback = if (mode == "Popular") "hot" else "best"
         val order = effectiveSort ?: fallback
         val q = mutableMapOf("limit" to if (cursor == null) "16" else "30")
@@ -345,12 +393,7 @@ internal class PublicReader(context: Context, base: String) {
                 if (seen.isNotEmpty()) q["after_ids"] = seen.joinToString(",")
             }
         }
-        val page = call("feed", q)
-        return FeedPage(
-            page.getJSONArray("items").objects().filter { it.visible() }.map { it.post() },
-            page.text("next_cursor").ifBlank { null },
-            page.text("sort").ifBlank { order },
-        )
+        return FeedResponse(call("feed", q), order)
     }
 
     private fun JSONObject.comment(): Comment {
@@ -374,21 +417,21 @@ internal class PublicReader(context: Context, base: String) {
     private fun JSONObject.comments() =
         Comments(getJSONArray("items").objects().map { it.comment() }, text("next_cursor").ifBlank { null })
 
-    suspend fun commentContext(postId: Int?, commentId: Int): CommentContext {
+    suspend fun commentContext(postId: Int?, commentId: Int, member: Member?): CommentContext {
         val context = call("comments/$commentId/context")
         val post = context.getJSONObject("post")
         val comment = context.getJSONObject("comment")
         if (post.optInt("post_id") <= 0 || (postId != null && post.optInt("post_id") != postId) || comment.optInt("comment_id") != commentId ||
-            !post.visible() || !comment.visible()) throw IOException("Comment unavailable")
+            !post.visible(member.nsfw) || !comment.visible(member.nsfw)) throw IOException("Comment unavailable")
         return CommentContext(
             post.post(), comment.comment(), context.items("ancestors").map { it.comment() },
             context.optInt("next_parent_id").takeIf { it > 0 },
         )
     }
 
-    suspend fun discussion(id: Int, sort: String = "best"): Discussion {
+    suspend fun discussion(id: Int, sort: String, member: Member?): Discussion {
         val post = call("posts/$id")
-        if (!post.visible()) throw IOException("Discussion unavailable")
+        if (!post.visible(member.nsfw)) throw IOException("Discussion unavailable")
         val tree = call("posts/$id/comment-tree", mapOf("sort" to sort, "limit" to "30"))
         return Discussion(
             post.post(),

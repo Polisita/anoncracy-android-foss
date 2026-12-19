@@ -76,7 +76,7 @@ internal fun SavedPosts(
         resolvedFeedSort = resolvedSort,
         rankedItemId = if (resolvedSort in listOf("new", "saved", "relevance")) null else "post_id",
         onPage = { resolvedSort = it.string("sort").ifBlank { resolvedSort } },
-        filter = { with(api) { it.visible() } && store.bookmarks[it.optInt("post_id")] != false },
+        filter = { with(api) { it.visible(member.nsfw) } && store.bookmarks[it.optInt("post_id")] != false },
     ) {
         val post = remember(it) { with(api) { it.post() } }
         FeedPreview(api, post, open) {
@@ -98,9 +98,12 @@ private fun FeedPreview(
             Text(post.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             action()
         }
-        PostImages(api, post, previewOnly = true)
-        if (post.body.isNotBlank())
-            Text(post.body, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        if (post.sensitive) NsfwBadge()
+        SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
+            PostImages(api, post, previewOnly = true)
+            if (post.body.isNotBlank())
+                Text(post.body, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
     }
 }
 
@@ -123,7 +126,7 @@ internal fun RecentlyViewed(api: PublicReader, member: Member?, open: (Int) -> U
                     try {
                         val record = api.call("posts/$id")
                         val post = with(api) {
-                            if (record.optInt("post_id") == id && record.optJSONObject("community") != null && record.visible())
+                            if (record.optInt("post_id") == id && record.optJSONObject("community") != null && record.visible(member.nsfw))
                                 record.post()
                             else null
                         }
@@ -232,11 +235,11 @@ internal fun Discovery(
                 suggestions =
                     found
                         .items("communities")
-                        .filter { with(api) { it.visible() } }
+                        .filter { with(api) { it.visible(member.nsfw) } }
                         .map { "a/" to it.string("community_name") } +
                         found
                             .items("people")
-                            .filter { with(api) { it.visible() } }
+                            .filter { with(api) { it.visible(member.nsfw) } }
                             .map { "u/" to it.string("user_name") }
             } catch (e: CancellationException) {
                 throw e
@@ -339,7 +342,7 @@ internal fun Discovery(
                 favoriteCommunityIds =
                     if (directory && joined && order == "Favorites first") favorites.toSet()
                     else null,
-                filter = { with(api) { it.visible() } },
+                filter = { with(api) { it.visible(member.nsfw) } },
             ) { item ->
                 val kind = if (directory) "Communities" else category
                 val title =
@@ -431,11 +434,14 @@ internal fun Discovery(
                             }
                         }
                     }
-                    for (detail in details.filter { it.isNotBlank() }) Text(
-                        detail, maxLines = 2, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
+                    if (item.isMature()) NsfwBadge()
+                    SensitiveBody(api, item, item.isMature(), details.joinToString(" ")) {
+                        for (detail in details.filter { it.isNotBlank() }) Text(
+                            detail, maxLines = 2, style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -455,18 +461,27 @@ internal fun CommunityPage(
     if (!name.matches(Regex("[A-Za-z0-9_-]+"))) return
     DataPage(api, "communities/by-name/$name") { initial ->
         var data by remember(initial) { mutableStateOf(initial) }
-        if (data.optBoolean("is_sensitive")) {
-            Text("Hidden by your content settings")
-            return@DataPage
-        }
         val id = data.getInt("community_id")
+        if (data.isMature()) {
+            if (member.nsfw == SensitiveChoice.Hide) {
+                Text("Hidden by your content settings")
+                return@DataPage
+            }
+            NsfwBadge()
+            var viewed by remember(id, member) { mutableStateOf(false) }
+            if (member.nsfw == SensitiveChoice.Blur && !viewed) {
+                Text("a/$name", style = MaterialTheme.typography.headlineSmall)
+                SensitiveCover(api, data.string("description")) { viewed = true }
+                return@DataPage
+            }
+        }
         var pinned by remember(id, member?.id) { mutableStateOf(emptyList<Post>()) }
         var pinsUnavailable by remember(id, member?.id) { mutableStateOf(false) }
         var pinAttempt by remember(id, member?.id) { mutableIntStateOf(0) }
         LaunchedEffect(id, member?.id, pinAttempt) {
             try {
                 pinned = api.call("communities/$id/pinned", arrayResponse = true).items("items")
-                    .filter { it.optJSONObject("community")?.optInt("community_id") == id && with(api) { it.visible() } }
+                    .filter { it.optJSONObject("community")?.optInt("community_id") == id && with(api) { it.visible(member.nsfw) } }
                     .distinctBy { it.getInt("post_id") }
                     .take(3)
                     .map { with(api) { it.post() } }
@@ -537,7 +552,7 @@ internal fun CommunityPage(
             TabStrip(listOf("Posts", "About", "Rules"), tab) { tab = it }
             when (tab) {
                 "About" -> DataPage(api, "communities/$id") { details ->
-                    if (details.optBoolean("is_sensitive")) Text("Hidden by your content settings")
+                    if (details.isMature() && !data.isMature()) Text("Hidden by your content settings")
                     else if (details.optInt("community_id") == id) CommunityAbout(api, name, details)
                 }
                 "Rules" ->
@@ -571,15 +586,16 @@ internal fun CommunityPage(
                             if (period != "all") put("period", period)
                         },
                         "No posts",
-                        filter = { with(api) { it.visible() } },
+                        filter = { with(api) { it.visible(member.nsfw) } },
                         rankedItemId = if (effectiveSort == "New") null else "post_id",
                         resolvedFeedSort = effectiveSort.lowercase(),
+                        federationCommunity = id,
                         header = {
                             if (pinned.isNotEmpty() || pinsUnavailable) {
                                 Column {
                                     Text("Pinned discussions", style = MaterialTheme.typography.titleSmall)
                                     for (post in pinned.filterNot(LocalFilters.current::hides)) Text(
-                                        post.title,
+                                        (if (post.sensitive) "NSFW · " else "") + post.title,
                                         Modifier.fillMaxWidth().clickable { open(post.id) }.padding(12.dp),
                                         style = MaterialTheme.typography.titleMedium,
                                         maxLines = 2,

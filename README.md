@@ -38,3 +38,11 @@ Anoncracy LLC reserves its trademark rights. The name and mark may be used
 to accurately identify and distribute the unmodified app, including builds
 from this source by F-Droid. Please distinguish modified versions from
 official releases. No endorsement of third-party builds is implied.
+
+## Network behavior
+
+The Android client uses Anoncracy's hosted API, including for Fediverse
+discussions. When discussion view counts are enabled, the app sends the IDs
+of visible local posts and comments to Anoncracy after one second in view.
+Fediverse previews are served by Anoncracy. Choosing View original opens the
+remote site. External servers may retain public replies and votes.

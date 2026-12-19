@@ -1,0 +1,484 @@
+package com.anoncracy.android
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+// Intentionally no vote direction or pending mutation.
+internal data class VoteDestination(val post: Int, val comment: Int?, val local: Boolean)
+internal val LocalVoteLogin = compositionLocalOf<(VoteDestination) -> Unit> { {} }
+internal val LocalVoteReturn = compositionLocalOf<VoteDestination?> { null }
+
+private fun JSONObject.sourceLabel(): String? =
+    (opt("source_score") as? Number)?.let { "Source ${it.toInt()}" }
+
+@Composable
+private fun GuestVotes(score: Int?, target: VoteDestination) {
+    val login = LocalVoteLogin.current
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        TextButton({ login(target) }, Modifier.semantics { contentDescription = "Sign in to upvote" }) { Text("↑") }
+        if (score != null) Text("Score $score", style = MaterialTheme.typography.labelMedium)
+        TextButton({ login(target) }, Modifier.semantics { contentDescription = "Sign in to downvote" }) { Text("↓") }
+    }
+}
+
+internal data class FederationAccess(
+    val enabled: Boolean, val viewer: Member?, val recheck: () -> Unit = {}
+)
+private val LocalOpenRemote = compositionLocalOf<(Int) -> Unit> { {} }
+
+// Posting follows the account, not a recyclable LazyColumn cell. Navigating away
+// never drops the result or makes another copy of a pending reply sendable.
+private class FederationWrites(val scope: kotlinx.coroutines.CoroutineScope) {
+    val pending = mutableStateMapOf<String, Boolean>()
+}
+private val LocalWrites = staticCompositionLocalOf<FederationWrites> { error("Missing federation session") }
+internal val LocalFederation = compositionLocalOf { FederationAccess(false, null) }
+internal fun Member?.canVoteHere() = this != null && verifiedSession && emailVerified
+
+@Composable
+internal fun RetentionNotice() {
+    Text("Other servers may keep public posts and replies even after you edit or delete them.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+internal fun FederationSession(api: PublicReader, member: Member?, content: @Composable () -> Unit) {
+    // A failed startup check must not disable federation for the whole session.
+    // Only explicit refresh or retry rechecks it, never scrolling or pagination.
+    var revision by remember(api, member?.id) { mutableIntStateOf(0) }
+    val recheck = remember(api, member?.id) { { revision += 1 } }
+    val enabled by produceState(false, api, member?.id, revision) {
+        value = try {
+            api.call("federation/status").optBoolean("enabled")
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+    }
+    val scope = rememberCoroutineScope()
+    val writes = remember(scope) { FederationWrites(scope) }
+    var opened by rememberSaveable(member?.id) { mutableStateOf<Int?>(null) }
+    CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck),
+        LocalWrites provides writes, LocalOpenRemote provides { opened = it }) {
+        content()
+        if (enabled) opened?.let { RemoteDialog(api, it) { opened = null } }
+    }
+}
+
+private fun JSONObject.safeRemote() = optInt("id") > 0 && !optBoolean("sensitive", true) &&
+    optJSONObject("group")?.optBoolean("sensitive", true) == false && string("canonical_url").isNotBlank()
+
+internal data class FeedEntry<T>(val local: T?, val remote: JSONObject?)
+
+internal fun JSONObject.signal(remote: Boolean) = FeedSignal(optInt("score"), optInt("comment_count"),
+    string(if (remote) "published_at" else "created_at"))
+
+internal fun <T> interleave(local: List<T>, remote: List<JSONObject>, sort: String?, period: String = "all",
+                            signal: (T) -> FeedSignal): List<FeedEntry<T>> {
+    val rows = local.map { FeedEntry(it, null) }
+    if (remote.isEmpty()) return rows
+    val extra = remote.distinctBy { it.getInt("id") }.distinctBy { it.string("canonical_url") }
+    val nativeSignals = local.map(signal)
+    val remoteSignals = extra.map { it.signal(true) }
+    val others = extra.map { FeedEntry<T>(null, it) }
+    if (sort == "new") return ((rows + others).zip(nativeSignals + remoteSignals))
+        .sortedByDescending { it.second.date }.map { it.first }
+    return rankedOrder(nativeSignals, remoteSignals, sort ?: "hot", period, Instant.now())
+        .map { if (it < 0) others[-1 - it] else rows[it] }
+}
+
+internal data class FeedWindow(val visible: Int, val raw: Int, val last: String, val more: Boolean)
+
+@Composable
+internal fun remotePage(api: PublicReader, surface: String, sort: String?, windows: List<FeedWindow>,
+                        attempt: Int, community: Int? = null): List<JSONObject> {
+    if (sort !in listOf("best", "hot", "top", "new") || !LocalFederation.current.enabled ||
+        surface !in listOf("home", "following", "popular", "community") ||
+        (surface == "community" && community == null) || windows.isEmpty()) return emptyList()
+    val latest = sort == "new"
+    val emptyCommunity = windows.size == 1 && windows.first().raw == 0 && !windows.first().more
+    if (!emptyCommunity && windows.none { it.visible > 0 }) return emptyList()
+    val result = mutableListOf<JSONObject>()
+    for ((index, window) in (if (latest) windows else windows.take(1)).withIndex()) {
+        if (latest && !emptyCommunity && window.visible == 0) continue
+        val limit = if (latest) featuredLimit(window.visible) else 12
+        val query = buildMap {
+            put("surface", surface)
+            put("limit", limit.toString())
+            community?.let { put("community_id", it.toString()) }
+            if (latest && window.more && window.last.isNotBlank()) put("since", window.last)
+            if (latest && index > 0 && windows[index-1].last.isNotBlank()) put("before", windows[index-1].last)
+        }
+        val route = if (latest) "chronological" else "featured"
+        result += key(api, query, route, attempt, index) {
+            val page by produceState(emptyList<JSONObject>()) {
+                try {
+                    value = api.call("federation/$route", query).items().filter { it.safeRemote() }
+                        .distinctBy { it.string("canonical_url") }.take(limit)
+                } catch (e: CancellationException) { throw e } catch (_: Exception) { /* optional */ }
+            }
+            page
+        }
+    }
+    return result
+}
+
+private fun decodePreview(raw: String): android.graphics.Bitmap? {
+    val bytes = previewBytes(raw) ?: return null
+    val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, info)
+    if (info.outMimeType != "image/webp" || info.outWidth !in 1..4096 || info.outHeight !in 1..4096 ||
+        info.outWidth * info.outHeight > 4194304) return null
+    info.inJustDecodeBounds = false
+    while (maxOf(info.outWidth, info.outHeight) / info.inSampleSize.coerceAtLeast(1) > 1600)
+        info.inSampleSize = info.inSampleSize.coerceAtLeast(1) * 2
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, info)
+}
+
+@Composable
+private fun FederationPreview(post: JSONObject, detail: Boolean = false) {
+    val raw = post.opt("preview_image") as? String ?: return
+    if (!post.safeRemote()) return
+    key(raw) {
+        val preview by produceState<android.graphics.Bitmap?>(null) {
+            value = withContext(Dispatchers.Default) { decodePreview(raw) }
+        }
+        preview?.let {
+            Image(it.asImageBitmap(), "Fediverse image preview",
+                Modifier.fillMaxWidth().wrapContentWidth().heightIn(max = if (detail) 420.dp else 220.dp)
+                    .aspectRatio(it.width.toFloat() / it.height), contentScale = ContentScale.Fit)
+        }
+    }
+}
+
+@Composable
+private fun FederationCounts(obj: JSONObject) {
+    val count = obj.optInt("comment_count", -1)
+    val score = obj.optInt("score")
+    val label = when {
+        count == 1 -> "Score $score  ·  1 reply"
+        count >= 0 -> "Score $score  ·  $count replies"
+        else -> "Score $score"
+    }
+    Text(listOfNotNull(label, obj.sourceLabel()).joinToString("  ·  "), style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
+}
+
+// Never mount spoiler text, alt text, media or link actions before reveal.
+// Keep separate reveal states for feed, discussion and each remote reply.
+@Composable
+private fun RemoteContent(obj: JSONObject, comment: Boolean = false, card: Boolean = false,
+                          gestures: Modifier = Modifier, after: @Composable () -> Unit = {}) {
+    val title = obj.string("title")
+    val body = obj.string("content")
+    val titleSpoiler = remember(title) { needsRemoteReveal(title) }
+    val guarded = remember(obj) {
+        titleSpoiler || needsRemoteReveal(body) || obj.optBoolean("is_spoiler") ||
+            obj.optBoolean("spoiler") || obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
+    }
+    var revealed by remember(obj, card) { mutableStateOf(false) }
+    if (!comment && (!titleSpoiler || revealed)) Text(title,
+        style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
+    if (guarded && !revealed) {
+        TextButton({ revealed = true }) { Text("Reveal spoiler") }
+        return
+    }
+    if (body.isNotBlank()) Text(body, gestures, maxLines = if (card) 3 else Int.MAX_VALUE)
+    if (!comment) FederationPreview(obj, detail = !card)
+    after()
+}
+
+@Composable
+internal fun RemoteCard(post: JSONObject) {
+    val open = LocalOpenRemote.current
+    Column(Modifier.fillMaxWidth().clickable { open(post.getInt("id")) }.padding(16.dp)) {
+        RemoteHeading(post)
+        RemoteContent(post, card = true)
+        FederationCounts(post)
+        if (LocalFederation.current.viewer == null) GuestVotes(null, VoteDestination(post.getInt("id"), null, false))
+    }
+    HorizontalDivider()
+}
+
+@Composable
+internal fun RemoteDialog(api: PublicReader, id: Int, close: () -> Unit) {
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize().readerSwipe("fed-$id", forward = true, dismiss = true) { close() }) {
+            Column(Modifier.safeDrawingPadding().imePadding()) {
+                TextButton(onClick = close) { Text("Back to feed") }
+                if (LocalFederation.current.viewer.canVoteHere())
+                    Text("Voting shares your fediverse address with the other server.",
+                        Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+                RemoteReplies(api, id, local = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteHeading(obj: JSONObject) {
+    val group = obj.optJSONObject("group")?.string("handle")
+    val author = obj.optJSONObject("author")?.string("handle")
+    val local = obj.string("local_community_name").takeIf { it.isNotBlank() }?.let { "a/$it" }
+    Text(listOfNotNull(local ?: "Fediverse", group, author).joinToString(" · "),
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+    if (obj.optBoolean("is_own") && obj.string("delivery_state").isNotBlank())
+        Text("Delivery: " + obj.string("delivery_state"), style = MaterialTheme.typography.bodySmall)
+}
+
+private data class RemoteCollapse(val collapsed: Boolean, val toggle: () -> Unit, val branch: () -> Unit)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, reload: Int = 0) {
+    if (!LocalFederation.current.enabled) return
+    val base = if (local) "federation/local/posts/$id" else "federation/threads/$id"
+    val focus = LocalVoteReturn.current?.takeIf { it.local == local && it.post == id }?.comment
+    var refresh by remember(base) { mutableIntStateOf(0) }
+    var loading by remember(base) { mutableStateOf(true) }
+    var doc by remember(base) { mutableStateOf<JSONObject?>(null) }
+    var failed by remember(base) { mutableStateOf(false) }
+    var collapsed by remember(base) { mutableStateOf(emptySet<Int>()) }
+    LaunchedEffect(base, refresh, reload) {
+        failed = false
+        loading = true
+        try {
+            val result = api.call(if (local) "$base/comments" else base, focus?.let { mapOf("focus_id" to it.toString()) } ?: emptyMap())
+            if (!local) require(result.getJSONObject("post").let { it.safeRemote() && it.getInt("id") == id })
+            doc = result
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { doc = null; failed = true }
+        finally { loading = false }
+    }
+    if (failed) TextButton(onClick = { refresh++ }) { Text("Retry Fediverse replies") }
+    if (doc == null && loading && !local) LinearProgressIndicator(Modifier.fillMaxWidth())
+    val data = doc ?: return
+    val parents = remember(data) {
+        data.items(if (local) "items" else "comments")
+            .filter { it.optInt("id") > 0 && !it.optBoolean("sensitive", true) }.distinctBy { it.getInt("id") }
+            .associateBy { it.getInt("id") }
+    }
+    val branches = remember(parents) { RemoteBranches(parents.mapValues { it.value.optInt("parent_id") }) }
+    val hidden = remember(branches, collapsed) { branches.descendants(collapsed) }
+    val comments = parents.filterKeys { it !in hidden }.values.toList()
+    fun collapseFor(comment: Int) = RemoteCollapse(comment in collapsed,
+        toggle = { collapsed = if (comment in collapsed) collapsed - comment else collapsed + comment },
+        branch = { collapsed = collapsed + branches.root(comment) })
+    if (local) {
+        if (comments.isNotEmpty() && LocalFederation.current.viewer.canVoteHere())
+            Text("Voting on these replies shares your fediverse address with the other server.",
+                style = MaterialTheme.typography.bodySmall)
+        comments.forEach { c ->
+            key(c.getInt("id")) {
+                LocalReply(focus == c.getInt("id")) {
+                    RemoteObject(api, c, base, collapseFor(c.getInt("id")), parents[c.optInt("parent_id")]) { refresh++ }
+                }
+            }
+        }
+    } else {
+        val state = rememberLazyListState()
+        val scope = rememberCoroutineScope()
+        val positions = comments.mapIndexed { i, c -> c.getInt("id") to i + 1 }.toMap()
+        LaunchedEffect(focus) {
+            focus?.let { positions[it] }?.let { state.scrollToItem(it) }
+        }
+        PullToRefreshBox(isRefreshing = loading, onRefresh = { if (!loading) refresh++ }, modifier = Modifier.fillMaxSize()) {
+            LazyColumn(Modifier.fillMaxSize(), state = state) {
+                item { RemoteObject(api, data.getJSONObject("post"), base) { refresh++ } }
+                items(comments, key = { it.getInt("id") }) { item ->
+                    val parent = item.optInt("parent_id")
+                    RemoteObject(api, item, base, collapseFor(item.getInt("id")), parents[parent], jump = {
+                        positions[parent]?.let { index -> scope.launch { state.scrollToItem(index) } }
+                    }) { refresh++ }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, collapse: RemoteCollapse? = null,
+                         parent: JSONObject? = null, jump: (() -> Unit)? = null, refresh: () -> Unit) {
+    val viewer = LocalFederation.current.viewer
+    val id = obj.getInt("id")
+    val comment = collapse != null
+    val target = VoteDestination(base.substringAfterLast('/').toInt(), id.takeIf { comment }, base.startsWith("federation/local/"))
+    val draftKey = remoteDraftKey(viewer?.id ?: 0, base, target.comment)
+    val writes = LocalWrites.current
+    val login = LocalVoteLogin.current
+    val haptic = LocalHapticFeedback.current
+    var draft by remember(draftKey) { mutableStateOf("") }
+    var replying by remember(draftKey) { mutableStateOf(false) }
+    var failed by remember(draftKey) { mutableStateOf(false) }
+    var userVote by remember(obj) { mutableIntStateOf(obj.optInt("user_vote")) }
+    val busy = writes.pending[draftKey] == true
+    fun send(vote: Int?, toggle: Boolean = true) {
+        if (writes.pending[draftKey] == true || viewer?.verifiedSession != true ||
+            (vote != null && (!viewer.canVoteHere() || (!toggle && userVote == vote)))) return
+        writes.pending[draftKey] = true
+        failed = false
+        writes.scope.launch {
+            try {
+                if (vote == null) {
+                    val sent = draft
+                    val body = JSONObject().put("content", sent)
+                    if (comment) body.put("parent_id", id)
+                    api.call("$base/replies", body = body)
+                    if (api.vault.get(draftKey) == sent) api.vault.put(draftKey, null)
+                    replying = false
+                    draft = ""
+                } else {
+                    val path = if (comment) "federation/comments/$id" else base
+                    val value = if (userVote == vote && toggle) 0 else vote
+                    api.call("$path/vote", body = JSONObject().put("value", value))
+                    userVote = value
+                }
+                refresh()
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+            finally { writes.pending.remove(draftKey) }
+        }
+    }
+    val nested = obj.optInt("parent_id") > 0 || obj.optInt("local_parent_id") > 0
+    Column(Modifier.fillMaxWidth().padding(start = if (nested) 28.dp else 16.dp, end = 16.dp, top = 12.dp)) {
+        if (nested) {
+            val name = parent?.optJSONObject("author")?.string("handle")
+            val label = when {
+                !name.isNullOrBlank() && parent !== obj -> "Replying to $name"
+                obj.optInt("local_parent_id") > 0 -> "Reply to local comment #" + obj.optInt("local_parent_id")
+                else -> "Reply to an unavailable comment"
+            }
+            val link = jump != null && !name.isNullOrBlank() && parent !== obj
+            Text(label, style = MaterialTheme.typography.labelMedium,
+                color = if (link) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = if (link) Modifier.clickable { jump?.invoke() }.padding(vertical = 6.dp) else Modifier)
+        }
+        RemoteHeading(obj)
+        if (collapse?.collapsed == true) {
+            TextButton(collapse.toggle) { Text("Expand") }
+            HorizontalDivider()
+            return@Column
+        }
+        val gestures = if (collapse == null) Modifier else Modifier.fillMaxWidth().combinedClickable(
+            onClickLabel = "Collapse comment",
+            onClick = collapse.toggle,
+            onLongClickLabel = "Collapse thread",
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                collapse.branch()
+            },
+            onDoubleClick = if (viewer != null && !viewer.canVoteHere()) null else ({
+                if (viewer == null) login(target)
+                else if (!busy && userVote != 1) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    send(1, toggle = false)
+                }
+            }),
+        ).padding(vertical = 6.dp)
+        RemoteContent(obj, comment = comment, gestures = gestures) {
+            if (!comment) originalDiscussion(obj.string("canonical_url"))?.let { destination ->
+                val links = androidx.compose.ui.platform.LocalUriHandler.current
+                var unavailable by remember(destination) { mutableStateOf(false) }
+                TextButton(onClick = {
+                    try {
+                        links.openUri(destination)
+                        unavailable = false
+                    } catch (_: IllegalArgumentException) {
+                        unavailable = true
+                    }
+                }) { Text("View original") }
+                if (unavailable) Text("No browser available to open this link.")
+            }
+        }
+        if (!comment) FederationCounts(obj)
+        else obj.sourceLabel()?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+        if (viewer == null) GuestVotes(obj.optInt("score").takeIf { comment }, target)
+        Row(Modifier.readerActionScroll(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            if (viewer.canVoteHere()) TextButton({ send(1) }, enabled = !busy) { Text(if (userVote == 1) "Undo ↑" else "Upvote") }
+            if (viewer.canVoteHere()) Text(obj.optInt("score").toString())
+            if (viewer.canVoteHere()) TextButton({ send(-1) }, enabled = !busy) { Text(if (userVote == -1) "Undo ↓" else "Downvote") }
+            if (viewer?.verifiedSession == true) TextButton({
+                if (!replying) draft = api.vault.get(draftKey).orEmpty()
+                replying = !replying
+            }, enabled = !busy) { Text(if (replying) "Close reply" else "Reply") }
+        }
+        if (replying && viewer?.verifiedSession == true) {
+            RetentionNotice()
+            OutlinedTextField(draft, {
+                api.vault.put(draftKey, it.ifEmpty { null })
+                draft = it
+            }, enabled = !busy, label = { Text("Public reply") }, modifier = Modifier.fillMaxWidth())
+            TextButton({ send(null) }, enabled = !busy && draft.isNotBlank()) { Text("Post reply") }
+        }
+        if (failed) Text("Couldn’t send. Please try again.")
+        HorizontalDivider()
+    }
+}
+
+@Composable
+internal fun FederationSources(api: PublicReader, community: Int) {
+    val path = "federation/communities/$community/sources"
+    val scope = rememberCoroutineScope()
+    var address by remember(path) { mutableStateOf("") }
+    var sources by remember(path) { mutableStateOf(emptyList<JSONObject>()) }
+    var busy by remember(path) { mutableStateOf(false) }
+    var failed by remember(path) { mutableStateOf(false) }
+    suspend fun load() { sources = api.call(path).items() }
+    LaunchedEffect(path) {
+        try { load() } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+    }
+    fun update(existing: JSONObject?) {
+        if (busy) return
+        busy = true
+        failed = false
+        scope.launch {
+            try {
+                val group = existing ?: api.call("federation/groups/resolve", body = JSONObject().put("handle", address.trim()))
+                require(existing != null || !group.optBoolean("sensitive", true))
+                api.call(path, body = JSONObject().put("group_id", group.getInt("id")).put("enabled", existing == null))
+                if (existing == null) address = ""
+                load()
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+            finally { busy = false }
+        }
+    }
+    sources.forEach { group ->
+        TextButton({ update(group) }, enabled = !busy) { Text("Remove " + group.string("handle")) }
+    }
+    OutlinedTextField(address, { address = it }, label = { Text("Community address or HTTPS URL") })
+    TextButton({ update(null) }, enabled = !busy && address.isNotBlank()) { Text("Add source") }
+    if (failed) Text("Couldn’t load or update community sources.")
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun LocalReply(focus: Boolean, content: @Composable () -> Unit) {
+    val requester = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    Box(Modifier.bringIntoViewRequester(requester)) { content() }
+    LaunchedEffect(focus) {
+        if (focus) {
+            withFrameNanos { }
+            requester.bringIntoView()
+        }
+    }
+}

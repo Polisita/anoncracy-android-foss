@@ -210,6 +210,7 @@ internal fun CreatePost(
                 )
             }
         policy?.let { current ->
+            if (current.settings.optBoolean("federation_enabled")) RetentionNotice()
             val selected = if (draft.optInt("flair_community") == current.id) draft.optInt("flair_id") else 0
             PostingOptions(current, selected, !busy) { label, id ->
                 edit("flair_id", id)

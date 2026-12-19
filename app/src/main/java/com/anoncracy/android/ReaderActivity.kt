@@ -60,7 +60,7 @@ class ReaderActivity : ComponentActivity() {
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
-                                    Result.failure<FeedPage>(e)
+                                    Result.failure<PublicReader.FeedResponse>(e)
                                 }
                             }
                             value = ReaderStartup(api, mode, page)
@@ -80,14 +80,14 @@ class ReaderActivity : ComponentActivity() {
 private class ReaderStartup(
     val api: PublicReader,
     private val mode: String,
-    private var page: Deferred<Result<FeedPage>>?,
+    private var page: Deferred<Result<PublicReader.FeedResponse>>?,
 ) {
     fun discard() {
         page?.cancel()
         page = null
     }
 
-    suspend fun take(requested: String): FeedPage? {
+    suspend fun take(requested: String): PublicReader.FeedResponse? {
         if (requested != mode) discard()
         val pending = page ?: return null
         page = null
@@ -97,6 +97,7 @@ private class ReaderStartup(
 
 private class FeedTimeline(val position: LazyListState) {
     var posts by mutableStateOf(emptyList<Post>())
+    var windows by mutableStateOf(emptyList<FeedWindow>())
     var sort: String? = null
     var next by mutableStateOf<String?>(null)
     var cursor by mutableStateOf<String?>(null)
@@ -116,6 +117,7 @@ private fun Reader(
     api: PublicReader,
     member: Member?,
     onReady: () -> Unit,
+    refreshAccount: suspend () -> Boolean,
     controls: @Composable () -> Unit,
     signIn: () -> Unit,
 ) {
@@ -175,17 +177,18 @@ private fun Reader(
     }
     val links = androidx.compose.ui.platform.LocalUriHandler.current
     val filters = LocalFilters.current
-    val votes = remember { VoteStore(api) }
+    val votes = remember(member) { VoteStore(api, member) }
     var membershipRevision by remember { mutableIntStateOf(0) }
     val home = rememberFeedTimeline(membershipRevision)
     val following = rememberFeedTimeline(membershipRevision)
-    val popular = rememberFeedTimeline(0)
+    val popular = rememberFeedTimeline(membershipRevision)
     val timeline = when (mode) {
         "Home" -> home
         "Following" -> following
         else -> popular
     }
     var attempt by remember { mutableIntStateOf(0) }
+    val recheckFederation = LocalFederation.current.recheck
     var refreshing by remember(timeline) { mutableStateOf(false) }
     var loading by remember(timeline) { mutableStateOf(false) }
     var failed by remember(timeline) { mutableStateOf(false) }
@@ -195,9 +198,12 @@ private fun Reader(
         loading = true
         failed = false
         try {
+            if (refreshing && member != null && !refreshAccount()) return@LaunchedEffect
             val previous = if (cursor == null) emptyList() else timeline.posts
             val initial = if (cursor == null && timeline.sort == null) startup.take(mode) else null
-            val page = initial ?: api.feed(cursor, mode, timeline.sort, previous)
+            val page = (initial ?: api.feed(cursor, mode, timeline.sort, previous)).forViewer(member)
+            timeline.windows = (if (cursor == null) emptyList() else timeline.windows) +
+                FeedWindow(page.posts.count { !filters.hides(it) }, page.rawCount, page.lastDate, page.next != null)
             timeline.sort = page.sort
             timeline.posts = (previous + page.posts).distinctBy { it.id }
             timeline.next = page.next?.takeUnless { it == cursor }
@@ -218,6 +224,41 @@ private fun Reader(
         member?.let { api.vault.put("open-post-" + it.id, null) }
         selected = null
     }
+    var marking by remember(member) { mutableStateOf<Post?>(null) }
+    var markingBusy by remember { mutableStateOf(false) }
+    var markingMessage by remember { mutableStateOf<String?>(null) }
+    marking?.let { post ->
+        MarkConfirmation(post, markingBusy, { marking = null }) {
+            if (member != null && member.canMarkNSFW(post) && !markingBusy) {
+                markingBusy = true
+                navigation.launch {
+                    try {
+                        markingMessage = api.markNSFW(member, post)
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: HttpFailure) {
+                        if (e.status != 409) {
+                            markingMessage = "Couldn’t confirm the NSFW mark (HTTP ${e.status}). Refresh before retrying."
+                            return@launch
+                        }
+                        markingMessage = "Moderation conflict. Check the current status before retrying."
+                    } catch (_: Exception) {
+                        markingMessage = "Couldn’t confirm the NSFW mark. Refresh before retrying."
+                        return@launch
+                    } finally {
+                        marking = null
+                        markingBusy = false
+                    }
+                    startup.discard()
+                    membershipRevision++
+                    if (selected == post.id) close()
+                }
+            }
+        }
+    }
+    markingMessage?.let { message ->
+        AlertDialog(onDismissRequest = { markingMessage = null }, text = { Text(message) },
+            confirmButton = { TextButton({ markingMessage = null }) { Text("OK") } })
+    }
     BackHandler(selected != null) { close() }
     val openPost: (Int) -> Unit = { id ->
         focusedComment = null
@@ -226,6 +267,10 @@ private fun Reader(
         member?.let { api.vault.put("open-post-" + it.id, id.toString()) }
         selected = id
         overlay = ""
+    }
+    val voteTarget = LocalVoteReturn.current
+    LaunchedEffect(voteTarget) {
+        if (voteTarget?.local == true) openPost(voteTarget.post)
     }
     val openComment: (Int, Int) -> Unit = { post, comment ->
         openPost(post)
@@ -303,9 +348,14 @@ private fun Reader(
     // The feed pane is removed on fold when a discussion is selected.
     // Resolve the photo against this account's visible timeline outside that pane.
     var galleryPost by rememberSaveable(mode) { mutableStateOf<Int?>(null) }
+    // Public galleries can survive folding. Never restore a blurred image without a fresh reveal.
+    var galleryReveal by remember(timeline, timeline.posts) { mutableStateOf<Int?>(null) }
     var galleryPage by rememberSaveable(mode) { mutableIntStateOf(-1) }
     galleryPost?.let { postId ->
-        timeline.posts.firstOrNull { it.id == postId && !filters.hides(it) }?.let { post ->
+        timeline.posts.firstOrNull {
+            it.id == postId && !filters.hides(it) &&
+                (!it.sensitive || member.nsfw == SensitiveChoice.Show || galleryReveal == it.id)
+        }?.let { post ->
             PostGallery(api, post, galleryPage) { page ->
                 galleryPage = page
                 if (page < 0) galleryPost = null
@@ -397,13 +447,25 @@ private fun Reader(
                         }
                         PullToRefreshBox(isRefreshing = refreshing, modifier = Modifier.weight(1f), onRefresh = {
                             if (!loading && !refreshing) {
+                                recheckFederation()
                                 refreshing = true
                                 timeline.cursor = null
                                 attempt++
                             }
                         }) {
+                        val local = timeline.posts.filterNot(filters::hides)
+                        val remote = remotePage(api, mode.lowercase(), timeline.sort,
+                            if (local.isEmpty() && timeline.posts.isNotEmpty()) emptyList() else timeline.windows, attempt)
+                        val feed = remember(local, remote, timeline.sort) {
+                            interleave(local, remote, timeline.sort) { FeedSignal(it.vote.score, it.commentCount, it.createdAt) }
+                        }
                         LazyColumn(Modifier.fillMaxSize().nestedScroll(headerScroll).then(swipe), state = timeline.position) {
-                            items(timeline.posts.filterNot(filters::hides), key = { it.id }) { post ->
+                            items(feed, key = { it.local?.id ?: "fed-" + it.remote!!.getInt("id") }) { entry ->
+                                val post = entry.local
+                                if (post == null) {
+                                    RemoteCard(entry.remote!!)
+                                    return@items
+                                }
                                 Column(
                                     Modifier.fillMaxWidth()
                                         .clickable { openPost(post.id) }
@@ -419,20 +481,24 @@ private fun Reader(
                                     )
                                     AuthorLink(post.author, post.authorIsModerator) { overlay = "profile/" + it }
                                     Text(post.title, style = MaterialTheme.typography.titleMedium)
-                                    post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
-                                    ImagePreviews(api, post, previewOnly = true) { index ->
-                                        galleryPost = post.id
-                                        galleryPage = index
+                                    if (post.sensitive) NsfwBadge()
+                                    SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
+                                        post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
+                                        ImagePreviews(api, post, previewOnly = true) { index ->
+                                            galleryReveal = post.id.takeIf { post.sensitive }
+                                            galleryPost = post.id
+                                            galleryPage = index
+                                        }
+                                        if (post.body.isNotBlank())
+                                            Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                     }
-                                    if (post.body.isNotBlank())
-                                        Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                 }
                                 Row(
                                     modifier = Modifier.readerActionScroll(),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                                 ) {
                                     Voting("posts", post.id, post.vote, votes, member, signIn)
-                                    ReportAction(api, member, post, signIn)
+                                    ReportAction(api, member, post, signIn, requestMark = { marking = it })
                                     DiscussionShare(post)
                                     Bookmark(api, votes, post.id, post.bookmarked, member, signIn)
                                 }
@@ -442,12 +508,12 @@ private fun Reader(
                                 when {
                                     loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
                                     failed ->
-                                        TextButton(onClick = { attempt++ }) {
+                                        TextButton(onClick = { recheckFederation(); attempt++ }) {
                                             Text("Retry loading feed")
                                         }
                                     timeline.next != null ->
                                         TextButton(onClick = { timeline.cursor = timeline.next }) { Text("More posts") }
-                                    timeline.posts.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
+                                    feed.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
                                 }
                             }
                         }
@@ -468,6 +534,7 @@ private fun Reader(
                     val sequence = timeline.posts.filterNot(filters::hides)
                     val current = sequence.indexOfFirst { it.id == id }
                     key(id, focusedComment) {
+                        CompositionLocalProvider(LocalMarkRequest provides { marking = it }) {
                         Thread(
                             api,
                             member,
@@ -493,6 +560,7 @@ private fun Reader(
                                 }
                             },
                         )
+                        }
                     }
                 }
             }
@@ -506,6 +574,8 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
     var member by remember { mutableStateOf<Member?>(null) }
     var ready by remember { mutableStateOf(false) }
     var login by remember { mutableStateOf(false) }
+    var pendingVoteTarget by remember { mutableStateOf<VoteDestination?>(null) }
+    var voteReturn by remember { mutableStateOf<VoteDestination?>(null) }
     var issue by remember { mutableStateOf("") }
     var retry by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
@@ -565,13 +635,49 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
         }
         return
     }
-    CompositionLocalProvider(LocalFilters provides filters) {
-        key(verified?.id) {
+    CompositionLocalProvider(LocalFilters provides filters, LocalVoteReturn provides voteReturn,
+        LocalSensitiveChoice provides verified.nsfw,
+        LocalVoteLogin provides { target ->
+            pendingVoteTarget = target
+            login = true
+        }) {
+        key(verified?.id, verified.nsfw) {
+            FederationSession(api, verified) {
+            voteReturn?.takeIf { !it.local && verified != null }?.let {
+                RemoteDialog(api, it.post) { voteReturn = null }
+            }
             Reader(
                 startup,
                 api,
                 verified,
                 onReady = onReady,
+                refreshAccount = {
+                    // Invalidate timelines and one-off reveals when the website setting changes.
+                    val current = try {
+                        api.restore()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e is HttpFailure && e.status in listOf(401, 403)) null
+                        else if (verified.nsfw != SensitiveChoice.Hide)
+                            verified?.copy(sensitiveChoice = SensitiveChoice.Hide)
+                        else throw e
+                    }
+                    when {
+                        member != verified -> false // a superseded request must not touch a new session
+                        current == null || current.id != verified?.id -> {
+                            startup.discard()
+                            api.jar.clear()
+                            voteReturn = null
+                            member = null
+                            false
+                        }
+                        else -> {
+                            member = current
+                            current.nsfw == verified.nsfw && current.verifiedSession
+                        }
+                    }
+                },
                 controls = {
                     TextButton(
                         enabled = !busy,
@@ -583,6 +689,7 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
                                     try {
                                         startup.discard()
                                         api.logout()
+                                        voteReturn = null
                                         member = null
                                     } catch (e: java.io.IOException) {
                                         issue = "Couldn’t sign out. Try again."
@@ -597,6 +704,7 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
                 },
                 signIn = { login = true },
             )
+            }
         }
     }
     if (issue.isNotBlank())
@@ -612,9 +720,14 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
             onMember = {
                 startup.discard()
                 member = it
+                if (it.verifiedSession) {
+                    voteReturn = pendingVoteTarget
+                    pendingVoteTarget = null
+                }
                 login = !it.verifiedSession
             },
             cancel = {
+                pendingVoteTarget = null
                 if (member?.verifiedSession == false) {
                     api.jar.clear()
                     member = null

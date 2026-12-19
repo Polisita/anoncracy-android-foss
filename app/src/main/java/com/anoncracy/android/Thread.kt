@@ -122,12 +122,12 @@ internal fun Thread(
         loading = true
         try {
             if (focusedId == null) {
-                val thread = api.discussion(id, sort)
+                val thread = api.discussion(id, sort, member)
                 post = thread.post
                 pages = thread.branches + (0 to thread.roots)
             } else {
                 val context = initialContext?.takeIf { attempt == 0 && it.comment.id == focusedId && it.post.id == id }
-                    ?: api.commentContext(id, focusedId)
+                    ?: api.commentContext(id, focusedId, member)
                 post = context.post
                 ancestors = context.ancestors
                 nextParent = context.nextParent?.takeUnless { parent -> parent == focusedId || ancestors.any { it.id == parent } }
@@ -137,11 +137,14 @@ internal fun Thread(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            post = null
             error = "Couldn’t load discussion."
         } finally {
             loading = false
         }
     }
+    var viewed by remember(post, member) { mutableStateOf(false) }
+    val covered = post?.sensitive == true && member.nsfw != SensitiveChoice.Show && !viewed
     val haptic = LocalHapticFeedback.current
     Column(modifier) {
         Row {
@@ -166,6 +169,15 @@ internal fun Thread(
                 Text("Discussion hidden")
                 return@let
             }
+            if (current.sensitive) NsfwBadge()
+            if (covered) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text(current.title, style = MaterialTheme.typography.titleLarge)
+                    if (member.nsfw == SensitiveChoice.Blur)
+                        SensitiveCover(api, current.body, current.images.firstOrNull()?.preview) { viewed = true }
+                }
+                return@let
+            }
             if (focusedId == null) PostGallery(api, current, galleryPage) { galleryPage = it }
             val entries = rows(pages, collapsed)
             val eligible = remember(pages, ancestors, filters, collapsed, showAncestors) {
@@ -179,6 +191,11 @@ internal fun Thread(
             PullToRefreshBox(isRefreshing = loading && pages.isNotEmpty(), onRefresh = {
                 if (!loading) attempt++
             }, modifier = Modifier.fillMaxSize()) {
+            val voteReturn = LocalVoteReturn.current
+            LaunchedEffect(voteReturn, current.id) {
+                if (voteReturn?.local == true && voteReturn.post == id && current.federationPublishable &&
+                    !filters.hides(current) && focusedId == null) position.scrollToItem(1)
+            }
             LazyColumn(Modifier.fillMaxSize(), state = position, contentPadding = PaddingValues(horizontal = 16.dp)) {
                 if (focusedId != null) {
                     item { Text(current.title, style = MaterialTheme.typography.titleMedium) }
@@ -189,7 +206,7 @@ internal fun Thread(
                             else scope.launch {
                                 loadingParents = true
                                 try {
-                                    val earlier = api.commentContext(id, parent)
+                                    val earlier = api.commentContext(id, parent, member)
                                     showAncestors = true
                                     ancestors = (earlier.ancestors + earlier.comment + ancestors).distinctBy { it.id }
                                     nextParent = earlier.nextParent?.takeUnless { n -> n == focusedId || ancestors.any { it.id == n } }
@@ -274,6 +291,9 @@ internal fun Thread(
                     }
                     HorizontalDivider()
                 }
+                if (post?.let { it.federationPublishable && !filters.hides(it) } == true) {
+                    item(key = "federated-$id") { RemoteReplies(api, id, reload = attempt) }
+                }
                 items(
                     entries,
                     key = { it.comment?.id?.toString() ?: "more-${it.parent}" },
@@ -310,7 +330,7 @@ internal fun Thread(
                                 Text(c.body, Modifier.fillMaxWidth().combinedClickable(
                                     onClickLabel = "Collapse comment",
                                     onClick = { collapsed = collapsed + c.id },
-                                    onDoubleClick = if (!c.visible) null else ({
+                                    onDoubleClick = if (!c.visible || (member != null && !member.canVoteHere())) null else ({
                                         if (member == null) signIn()
                                         else {
                                             val path = "comments/${c.id}/vote"
@@ -395,6 +415,7 @@ internal fun Thread(
             }
         }
     }
+    if (covered || post == null) return
     if (searching) DiscussionSearch(api, id, { searching = false }) { comment ->
         searching = false
         focusComment(comment)
@@ -441,6 +462,7 @@ internal fun Thread(
                     member.id,
                     id,
                     parent,
+                    federated = source?.federationPublishable == true,
                     contextTitle = if (parent == 0) source?.title else reply?.author,
                     contextBody = if (parent == 0) source?.body else reply?.body,
                     close = {
@@ -459,6 +481,7 @@ internal fun Thread(
 
 @Composable
 private fun DiscussionSearch(api: PublicReader, id: Int, close: () -> Unit, open: (Int) -> Unit) {
+    val mode = LocalSensitiveChoice.current
     var input by rememberSaveable(id) { mutableStateOf("") }
     var query by rememberSaveable(id) { mutableStateOf("") }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
@@ -482,7 +505,7 @@ private fun DiscussionSearch(api: PublicReader, id: Int, close: () -> Unit, open
                 )
                 if (query.isNotEmpty()) Pages(
                     api, "posts/$id/comments/search", mapOf("q" to query, "limit" to "20"), "No matching comments",
-                    filter = { it.optInt("post_id") == id && it.optInt("comment_id") > 0 && with(api) { it.visible() } },
+                    filter = { it.optInt("post_id") == id && it.optInt("comment_id") > 0 && with(api) { it.visible(mode) } },
                 ) { result ->
                     Column(Modifier.fillMaxWidth().clickable { open(result.getInt("comment_id")) }.padding(12.dp)) {
                         val author = result.string("author_name")
@@ -501,6 +524,7 @@ private fun Composer(
     member: Int,
     post: Int,
     parent: Int,
+    federated: Boolean,
     contextTitle: String?,
     contextBody: String?,
     close: () -> Unit,
@@ -547,6 +571,7 @@ private fun Composer(
                         else -> "Replying to $contextTitle"
                     }
                     Column(Modifier.padding(horizontal = 16.dp).padding(bottom = if (short) 0.dp else 6.dp)) {
+                        if (federated) RetentionNotice()
                         if (!short) ComposerGrip(expanded, !busy, { expanded = it }, close)
                         Row(Modifier.padding(top = if (short) 4.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,

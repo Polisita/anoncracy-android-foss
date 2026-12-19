@@ -10,6 +10,26 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+internal fun Member?.canMarkNSFW(post: Post) =
+    this != null && verifiedSession && siteAdmin && post.id > 0 && post.communityId > 0 &&
+        post.authorId != id && !post.viewerIsAuthor && !post.deleted && !post.sensitive && !post.markedByModerator
+
+internal val LocalMarkRequest = compositionLocalOf<(Post) -> Unit> { {} }
+
+@Composable
+internal fun MarkConfirmation(post: Post, busy: Boolean, close: () -> Unit, submit: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) close() },
+        title = { Text("Mark NSFW?") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("“${post.title}”", style = MaterialTheme.typography.titleMedium)
+            Text("This restricts the post to adults and may hide or blur it based on their settings. The author will be notified and the action will appear in the public moderation log.")
+        } },
+        confirmButton = { TextButton(enabled = !busy, onClick = submit) { Text(if (busy) "Checking…" else "Mark NSFW") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } }
+    )
+}
+
 private val categories =
     mapOf(
         "" to "Other",
@@ -30,6 +50,7 @@ internal fun ReportAction(
     post: Post,
     signIn: () -> Unit,
     comment: Comment? = null,
+    requestMark: (Post) -> Unit = LocalMarkRequest.current,
 ) {
     val kind = if (comment == null) "post" else "comment"
     val owns =
@@ -52,6 +73,10 @@ internal fun ReportAction(
             )
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (comment == null && member.canMarkNSFW(post)) DropdownMenuItem(
+                text = { Text("Mark NSFW") },
+                onClick = { menu = false; requestMark(post) },
+            )
             if (member != null && comment == null) DropdownMenuItem(
                 text = { Text("Hide post") },
                 onClick = { menu = false; hide = true },

@@ -38,7 +38,7 @@ internal fun JSONObject.articleLink(): ArticleLink? {
     return ArticleLink(
         url, metadata?.string("site_name").orEmpty().ifBlank { url.host.removePrefix("www.") },
         ready, metadata?.string("title").orEmpty(),
-        if (optBoolean("is_sensitive") || optBoolean("is_spoiler")) "" else metadata?.string("description").orEmpty(),
+        if (optBoolean("is_spoiler")) "" else metadata?.string("description").orEmpty(),
         byline,
         preview?.takeIf { it.optInt("discussions") > 0 }?.string("url_hash")
             ?.takeIf { it.matches(articleHashPattern) },
@@ -75,13 +75,15 @@ internal fun RelatedDiscussions(api: PublicReader, hash: String, postId: Int, op
     TextButton(onClick = { expanded = !expanded }) { Text("Also discussed in") }
     if (!expanded) return
     DataPage(api, "links/$hash/posts", mapOf("exclude" to postId.toString(), "limit" to limit.toString())) { page ->
+        val mode = LocalSensitiveChoice.current
         val rows = page.items().filter { row ->
-            row.optInt("post_id") > 0 && row.optInt("post_id") != postId && with(api) { row.visible() }
+            row.optInt("post_id") > 0 && row.optInt("post_id") != postId && with(api) { row.visible(mode) }
         }
         if (rows.isEmpty()) Text("No other discussions to show")
         for (row in rows) {
             TextButton(onClick = { openPost(row.getInt("post_id")) }) {
                 Column {
+                    if (row.isMature()) NsfwBadge()
                     Text(row.string("title"))
                     Text("a/" + row.string("community"), style = MaterialTheme.typography.labelMedium)
                 }

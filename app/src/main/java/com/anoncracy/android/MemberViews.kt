@@ -41,7 +41,7 @@ internal data class Vote(val score: Int, val direction: Int)
 
 internal fun JSONObject.vote() = Vote(optInt("score"), optInt("user_vote"))
 
-internal class VoteStore(val api: PublicReader) {
+internal class VoteStore(val api: PublicReader, private val viewer: Member?) {
     val bookmarks = mutableStateMapOf<Int, Boolean>()
 
     val results = mutableStateMapOf<String, Vote>()
@@ -49,6 +49,7 @@ internal class VoteStore(val api: PublicReader) {
     val failures = mutableStateMapOf<String, Boolean>()
 
     suspend fun cast(path: String, initial: Vote, direction: Int, toggle: Boolean = true) {
+        if (!viewer.canVoteHere()) { failures[path] = true; return }
         val current = (results[path] ?: initial).direction
         if (busy[path] == true || (!toggle && current == direction)) return
         busy[path] = true
@@ -94,7 +95,7 @@ internal fun Voting(
             )
             IconButton(
                 interactionSource = interaction,
-                enabled = store.busy[path] != true,
+                enabled = store.busy[path] != true && (member == null || member.canVoteHere()),
                 modifier =
                     Modifier.semantics {
                         contentDescription = label
@@ -202,6 +203,7 @@ internal fun Pages(
     favoriteCommunityIds: Set<Int>? = null,
     rankedItemId: String? = null,
     resolvedFeedSort: String? = null,
+    federationCommunity: Int? = null,
     onPage: (JSONObject) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
     row: @Composable (JSONObject) -> Unit,
@@ -209,6 +211,7 @@ internal fun Pages(
     key(path, query, favoriteCommunityIds != null) {
         var cursor by remember { mutableStateOf<Pair<String, String>?>(null) }
         var next by remember { mutableStateOf<Pair<String, String>?>(null) }
+        var windows by remember { mutableStateOf(emptyList<FeedWindow>()) }
         var records by remember { mutableStateOf(emptyList<JSONObject>()) }
         var attempt by remember { mutableIntStateOf(0) }
         var loading by remember { mutableStateOf(true) }
@@ -231,6 +234,11 @@ internal fun Pages(
                             listOfNotNull(cursor).toMap(),
                     )
                 onPage(page)
+                if (federationCommunity != null) {
+                    val batch = page.items()
+                    windows = windows + FeedWindow(batch.count(filter), batch.size,
+                        batch.lastOrNull()?.string("created_at").orEmpty(), page.string("next_cursor").isNotEmpty())
+                }
                 val searchId = if (path == "search") when (query["type"]) {
                     "posts" -> "post_id"
                     "comments" -> "comment_id"
@@ -270,25 +278,33 @@ internal fun Pages(
                 loading = false
             }
         }
-        LazyColumn {
-            if (header != null) item { header() }
-            val filtered = records.filter(filter)
-            val visible =
+        val filtered = records.filter(filter)
+        val visible =
                 if (favoriteCommunityIds == null) filtered
                 else
                     filtered.sortedByDescending {
                         it.optInt("community_id") in favoriteCommunityIds
                     }
-            items(visible) {
-                row(it)
+        val recheckFederation = LocalFederation.current.recheck
+        val remote = remotePage(api, "community", resolvedFeedSort, windows, attempt, federationCommunity)
+        val feed = remember(visible, remote, resolvedFeedSort, query) {
+            interleave(visible, remote, resolvedFeedSort, query["period"] ?: "all") { it.signal(false) }
+        }
+        LazyColumn {
+            if (header != null) item { header() }
+            items(feed) {
+                if (it.local != null) row(it.local) else RemoteCard(it.remote!!)
                 HorizontalDivider()
             }
             item {
                 when {
-                    failed -> TextButton(onClick = { attempt++ }) { Text("Retry loading") }
+                    failed -> TextButton(onClick = {
+                        if (federationCommunity != null) recheckFederation()
+                        attempt++
+                    }) { Text("Retry loading") }
                     loading -> LinearProgressIndicator()
                     next != null -> TextButton(onClick = { cursor = next }) { Text("Load more") }
-                    visible.isEmpty() -> Text(empty, Modifier.padding(16.dp))
+                    feed.isEmpty() -> Text(empty, Modifier.padding(16.dp))
                 }
             }
         }
@@ -343,21 +359,22 @@ internal fun Profile(api: PublicReader, name: String, member: Member?, openPost:
     DataPage(api, "users/by-name/$name", mapOf("include_inactive" to "true")) { p ->
         val id = p.getInt("user_id")
         val blocked = LocalFilters.current.blocks(id)
-        if (member != null && member.id != id && (blocked || p.optBoolean("is_sensitive"))) {
+        if (member != null && member.id != id && (blocked || (p.isMature() && member.nsfw == SensitiveChoice.Hide))) {
             ProfileSafety(api, id, name)
         }
         if (blocked) {
             Text("Blocked account · u/$name")
             return@DataPage
         }
-        if (p.optBoolean("is_sensitive") && member?.id != id) {
+        if (p.isMature() && member?.id != id && member.nsfw == SensitiveChoice.Hide) {
             Text("Hidden by your content settings")
             return@DataPage
         }
         Column(Modifier.padding(horizontal = 16.dp)) {
             val closed = p.optBoolean("is_closed")
-            val sensitive = p.optBoolean("is_sensitive")
-            var revealed by rememberSaveable(id, member?.id) { mutableStateOf(false) }
+            val sensitive = p.isMature()
+            if (sensitive) NsfwBadge()
+            var revealed by remember(id, member, sensitive) { mutableStateOf(member.nsfw == SensitiveChoice.Show) }
             val showIdentity = !closed && (!sensitive || revealed)
             val avatar = if (showIdentity) api.imagePreview(p.string("avatar_url")) else null
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -392,7 +409,11 @@ internal fun Profile(api: PublicReader, name: String, member: Member?, openPost:
                 }
             }
             if (member != null && member.id != id && !closed) ProfileSafety(api, id, name)
-            if (sensitive && !revealed) return@Column
+            if (sensitive && !revealed) {
+                if (!closed && member.nsfw == SensitiveChoice.Blur)
+                    SensitiveCover(api, p.string("bio"), api.imagePreview(p.string("avatar_url"))) { revealed = true }
+                return@Column
+            }
             TabStrip(listOf("Overview", "Posts", "Comments", "About", "Service"), tab) {
                 tab = it
                 if (tab == "Overview" && sort == "Controversial") {
@@ -440,7 +461,7 @@ internal fun Profile(api: PublicReader, name: String, member: Member?, openPost:
                         tab == "Posts" -> "post_id"
                         else -> "comment_id"
                     },
-                    filter = { with(api) { it.visible() } && !it.optBoolean("post_is_sensitive") },
+                    filter = { with(api) { it.visible(member.nsfw) } },
                 ) {
                     Column(
                         Modifier.fillMaxWidth()
@@ -455,7 +476,10 @@ internal fun Profile(api: PublicReader, name: String, member: Member?, openPost:
                             it.string("title").ifBlank { it.string("post_title") },
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        if (it.has("comment_id")) Text(it.string("content"), maxLines = 3)
+                        if (it.isMature()) NsfwBadge()
+                        if (it.has("comment_id")) SensitiveBody(api, it, it.isMature(), it.string("content")) {
+                            Text(it.string("content"), maxLines = 3)
+                        }
                     }
                 }
             }

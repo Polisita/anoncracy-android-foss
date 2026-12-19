@@ -1,0 +1,1 @@
+Read Fediverse discussions alongside local posts. Swipe back, pull to refresh, collapse replies and keep your drafts. Sensitive posts follow your account’s Hide, Blur or Show setting. Search results and moderation reports refresh after a post is marked.
