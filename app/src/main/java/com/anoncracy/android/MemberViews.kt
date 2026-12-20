@@ -211,7 +211,9 @@ internal fun Pages(
     key(path, query, favoriteCommunityIds != null) {
         var cursor by remember { mutableStateOf<Pair<String, String>?>(null) }
         var next by remember { mutableStateOf<Pair<String, String>?>(null) }
-        var windows by remember { mutableStateOf(emptyList<FeedWindow>()) }
+        val federation = LocalFederation.current
+        var lastDate by remember { mutableStateOf("") }
+        var candidates by remember { mutableStateOf(emptyList<JSONObject>()) }
         var records by remember { mutableStateOf(emptyList<JSONObject>()) }
         // Restore the visible rows from the current authenticated API. Saving just
         // the page depth avoids retaining private records, reveals or stale cursors.
@@ -238,12 +240,16 @@ internal fun Pages(
                         pageQuery + (if (seenIds.isEmpty()) emptyMap() else mapOf("after_ids" to seenIds)) +
                             listOfNotNull(cursor).toMap(),
                     )
-                onPage(page)
                 if (federationCommunity != null) {
                     val batch = page.items()
-                    windows = windows + FeedWindow(batch.count(filter), batch.size,
+                    val window = FeedWindow(batch.count(filter), batch.size,
                         batch.lastOrNull()?.string("created_at").orEmpty(), page.string("next_cursor").isNotEmpty())
+                    candidates = remotePage(api, federation, "community", page.string("sort").ifBlank { resolvedFeedSort.orEmpty() },
+                        window, if (cursor == null) null else lastDate,
+                        if (cursor == null) emptyList() else candidates, federationCommunity)
+                    lastDate = window.last
                 }
+                onPage(page)
                 val searchId = if (path == "search") when (query["type"]) {
                     "posts" -> "post_id"
                     "comments" -> "comment_id"
@@ -293,7 +299,7 @@ internal fun Pages(
                         it.optInt("community_id") in favoriteCommunityIds
                     }
         val recheckFederation = LocalFederation.current.recheck
-        val remote = remotePage(api, "community", resolvedFeedSort, windows, attempt, federationCommunity)
+        val remote = if (federation.enabled) candidates else emptyList()
         val feed = remember(visible, remote, resolvedFeedSort, query) {
             interleave(visible, remote, resolvedFeedSort, query["period"] ?: "all") { it.signal(false) }
         }

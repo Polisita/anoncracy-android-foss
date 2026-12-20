@@ -20,6 +20,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -45,7 +47,8 @@ private fun GuestVotes(score: Int?, target: VoteDestination) {
 }
 
 internal data class FederationAccess(
-    val enabled: Boolean, val viewer: Member?, val recheck: () -> Unit = {}
+    val enabled: Boolean, val viewer: Member?, val recheck: () -> Unit = {},
+    val ready: suspend () -> Boolean = { false }
 )
 private val LocalOpenRemote = compositionLocalOf<(Int) -> Unit> { {} }
 
@@ -68,17 +71,28 @@ internal fun RetentionNotice() {
 internal fun FederationSession(api: PublicReader, member: Member?, content: @Composable () -> Unit) {
     // A failed startup check must not disable federation for the whole session.
     // Only explicit refresh or retry rechecks it, never scrolling or pagination.
-    var revision by remember(api, member?.id) { mutableIntStateOf(0) }
-    val recheck = remember(api, member?.id) { { revision += 1 } }
-    val enabled by produceState(false, api, member?.id, revision) {
-        value = try {
-            api.call("federation/status").optBoolean("enabled")
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+    var check by remember(api, member?.id) { mutableStateOf(CompletableDeferred<Boolean>()) }
+    var enabled by remember(api, member?.id) { mutableStateOf(false) }
+    val recheck: () -> Unit = remember(api, member?.id) {
+        {
+            check.complete(false)
+            check = CompletableDeferred()
+        }
+    }
+    val pending = check
+    LaunchedEffect(pending) {
+        try {
+            val result = try {
+                withTimeoutOrNull(5000) { api.call("federation/status").optBoolean("enabled") } == true
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+            if (check === pending) enabled = result
+            pending.complete(result)
+        } finally { pending.complete(false) }
     }
     val scope = rememberCoroutineScope()
     val writes = remember(scope) { FederationWrites(scope) }
     var opened by rememberSaveable(member?.id) { mutableStateOf<Int?>(null) }
-    CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck),
+    CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck) { check.await() },
         LocalWrites provides writes, LocalOpenRemote provides { opened = it }) {
         content()
         if (enabled) opened?.let { RemoteDialog(api, it) { opened = null } }
@@ -113,38 +127,31 @@ internal fun <T> interleave(local: List<T>, remote: List<JSONObject>, sort: Stri
 
 internal data class FeedWindow(val visible: Int, val raw: Int, val last: String, val more: Boolean)
 
-@Composable
-internal fun remotePage(api: PublicReader, surface: String, sort: String?, windows: List<FeedWindow>,
-                        attempt: Int, community: Int? = null): List<JSONObject> {
-    if (sort !in listOf("best", "hot", "top", "new") || !LocalFederation.current.enabled ||
+// Fetch a single window without triggering a second, composition-driven loading
+// pass. New appends one time range. Ranked feeds reuse their first candidates.
+internal suspend fun remotePage(api: PublicReader, access: FederationAccess, surface: String, sort: String?,
+                                window: FeedWindow, before: String?, prior: List<JSONObject>,
+                                community: Int? = null): List<JSONObject> {
+    if (sort !in listOf("best", "hot", "top", "new") ||
         surface !in listOf("home", "following", "popular", "community") ||
-        (surface == "community" && community == null) || windows.isEmpty()) return emptyList()
+        (surface == "community" && community == null) || !access.ready()) return emptyList()
     val latest = sort == "new"
-    val emptyCommunity = windows.size == 1 && windows.first().raw == 0 && !windows.first().more
-    if (!emptyCommunity && windows.none { it.visible > 0 }) return emptyList()
-    val result = mutableListOf<JSONObject>()
-    for ((index, window) in (if (latest) windows else windows.take(1)).withIndex()) {
-        if (latest && !emptyCommunity && window.visible == 0) continue
-        val limit = if (latest) featuredLimit(window.visible) else 12
-        val query = buildMap {
-            put("surface", surface)
-            put("limit", limit.toString())
-            community?.let { put("community_id", it.toString()) }
-            if (latest && window.more && window.last.isNotBlank()) put("since", window.last)
-            if (latest && index > 0 && windows[index-1].last.isNotBlank()) put("before", windows[index-1].last)
-        }
-        val route = if (latest) "chronological" else "featured"
-        result += key(api, query, route, attempt, index) {
-            val page by produceState(emptyList<JSONObject>()) {
-                try {
-                    value = api.call("federation/$route", query).items().filter { it.safeRemote() }
-                        .distinctBy { it.string("canonical_url") }.take(limit)
-                } catch (e: CancellationException) { throw e } catch (_: Exception) { /* optional */ }
-            }
-            page
-        }
+    if (before != null && !latest) return prior
+    if (window.visible == 0 && (before != null || window.raw != 0 || window.more)) return prior
+    val limit = if (latest) featuredLimit(window.visible) else 12
+    val query = buildMap {
+        put("surface", surface)
+        put("limit", limit.toString())
+        community?.let { put("community_id", it.toString()) }
+        if (latest && window.more && window.last.isNotBlank()) put("since", window.last)
+        if (latest && !before.isNullOrBlank()) put("before", before)
     }
-    return result
+    val route = if (latest) "chronological" else "featured"
+    return try {
+        val page = withTimeoutOrNull(5000) { api.call("federation/$route", query) }
+        prior + page?.items().orEmpty().filter { it.safeRemote() }
+            .distinctBy { it.string("canonical_url") }.take(limit)
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { prior }
 }
 
 private fun decodePreview(raw: String): android.graphics.Bitmap? {

@@ -99,7 +99,8 @@ private class ReaderStartup(
 
 private class FeedTimeline(val position: LazyListState) {
     var posts by mutableStateOf(emptyList<Post>())
-    var windows by mutableStateOf(emptyList<FeedWindow>())
+    var lastDate = ""
+    var remote by mutableStateOf(emptyList<org.json.JSONObject>())
     var sort: String? = null
     var next by mutableStateOf<String?>(null)
     var cursor by mutableStateOf<String?>(null)
@@ -214,7 +215,8 @@ private fun Reader(
         else -> popular
     }
     var attempt by remember { mutableIntStateOf(0) }
-    val recheckFederation = LocalFederation.current.recheck
+    val federation = LocalFederation.current
+    val recheckFederation = federation.recheck
     var refreshing by remember(timeline) { mutableStateOf(false) }
     var loading by remember(timeline) { mutableStateOf(false) }
     var failed by remember(timeline) { mutableStateOf(false) }
@@ -228,8 +230,12 @@ private fun Reader(
             val previous = if (cursor == null) emptyList() else timeline.posts
             val initial = if (cursor == null && timeline.sort == null) startup.take(mode) else null
             val page = (initial ?: api.feed(cursor, mode, timeline.sort, previous)).forViewer(member)
-            timeline.windows = (if (cursor == null) emptyList() else timeline.windows) +
-                FeedWindow(page.posts.count { !filters.hides(it) }, page.rawCount, page.lastDate, page.next != null)
+            val window = FeedWindow(page.posts.count { !filters.hides(it) }, page.rawCount, page.lastDate, page.next != null)
+            val candidates = remotePage(api, federation, mode.lowercase(), page.sort, window,
+                if (cursor == null) null else timeline.lastDate,
+                if (cursor == null) emptyList() else timeline.remote)
+            timeline.lastDate = window.last
+            timeline.remote = candidates
             timeline.sort = page.sort
             timeline.posts = (previous + page.posts).distinctBy { it.id }
             timeline.next = page.next?.takeUnless { it == cursor }
@@ -484,8 +490,8 @@ private fun Reader(
                             }
                         }) {
                         val local = timeline.posts.filterNot(filters::hides)
-                        val remote = remotePage(api, mode.lowercase(), timeline.sort,
-                            if (local.isEmpty() && timeline.posts.isNotEmpty()) emptyList() else timeline.windows, attempt)
+                        val remote = if (federation.enabled && (local.isNotEmpty() || timeline.posts.isEmpty()))
+                            timeline.remote else emptyList()
                         val feed = remember(local, remote, timeline.sort) {
                             interleave(local, remote, timeline.sort) { FeedSignal(it.vote.score, it.commentCount, it.createdAt) }
                         }

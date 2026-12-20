@@ -1,0 +1,1 @@
+Pull to refresh keeps the current feed in place while new Anoncracy and Fediverse posts load together.
