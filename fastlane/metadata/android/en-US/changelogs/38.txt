@@ -1,0 +1,1 @@
+Pull to refresh the feed for a single centered gavel strike. With system animations disabled, the gavel stays still. Local and federated posts refresh together.

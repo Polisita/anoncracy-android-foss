@@ -45,6 +45,26 @@ internal fun LaunchGavel() {
     }
 }
 
+// The refresh gesture owns one strike, independent of network completion.
+@Composable
+internal fun RefreshGavel(modifier: Modifier, finished: () -> Unit) {
+    val progress = remember { Animatable(0f) }
+    val motion = ValueAnimator.areAnimatorsEnabled()
+    LaunchedEffect(motion) {
+        if (motion) progress.animateTo(1f, tween(700, easing = LinearEasing))
+        else kotlinx.coroutines.delay(350)
+        finished()
+    }
+    Canvas(modifier.size(96.dp, 76.dp).graphicsLayer {
+        alpha = ((1f - progress.value) * 7f).coerceIn(0f, 1f)
+    }) {
+        val scale = min(size.width / 220, size.height / 170)
+        scale(scale, scale, pivot = Offset.Zero) {
+            drawGavel(if (motion) progress.value * 1.1f else 0f)
+        }
+    }
+}
+
 private val deep = Color(0xFF47298C)
 private val violet = Color(0xFF7A4FE0)
 private val lilac = Color(0xFFC2ABFF)

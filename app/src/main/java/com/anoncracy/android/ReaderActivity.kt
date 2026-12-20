@@ -217,6 +217,7 @@ private fun Reader(
     var attempt by remember { mutableIntStateOf(0) }
     val federation = LocalFederation.current
     val recheckFederation = federation.recheck
+    var refreshStrike by remember(timeline) { mutableStateOf<Any?>(null) }
     var refreshing by remember(timeline) { mutableStateOf(false) }
     var loading by remember(timeline) { mutableStateOf(false) }
     var failed by remember(timeline) { mutableStateOf(false) }
@@ -484,6 +485,7 @@ private fun Reader(
                         PullToRefreshBox(isRefreshing = refreshing, modifier = Modifier.weight(1f), onRefresh = {
                             if (!loading && !refreshing) {
                                 recheckFederation()
+                                refreshStrike = Any()
                                 refreshing = true
                                 timeline.cursor = null
                                 attempt++
@@ -550,6 +552,13 @@ private fun Reader(
                                     timeline.next != null ->
                                         TextButton(onClick = { timeline.cursor = timeline.next }) { Text("More posts") }
                                     feed.isEmpty() -> Text("No public posts", Modifier.padding(16.dp))
+                                }
+                            }
+                        }
+                        refreshStrike?.let { strike ->
+                            key(strike) {
+                                RefreshGavel(Modifier.align(androidx.compose.ui.Alignment.Center)) {
+                                    if (refreshStrike === strike) refreshStrike = null
                                 }
                             }
                         }
