@@ -81,6 +81,14 @@ internal fun Voting(
     val value = store.results[path] ?: initial
     val scope = rememberCoroutineScope()
     val failed = store.failures[path] == true
+    DiscussionVotes(path, value, store.busy[path] != true && (member == null || member.canVoteHere()), failed) { direction ->
+        if (member == null) signIn()
+        else scope.launch { store.cast(path, initial, direction) }
+    }
+}
+
+@Composable
+internal fun DiscussionVotes(path: String, value: Vote, enabled: Boolean, failed: Boolean, cast: (Int) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         for (direction in listOf(1, -1)) {
             if (direction < 0)
@@ -95,15 +103,14 @@ internal fun Voting(
             )
             IconButton(
                 interactionSource = interaction,
-                enabled = store.busy[path] != true && (member == null || member.canVoteHere()),
+                enabled = enabled,
                 modifier =
                     Modifier.semantics {
                         contentDescription = label
                         selected = value.direction == direction
                     },
                 onClick = {
-                    if (member == null) signIn()
-                    else scope.launch { store.cast(path, initial, direction) }
+                    cast(direction)
                 },
             ) {
                 Text(

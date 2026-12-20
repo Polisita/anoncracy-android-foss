@@ -32,6 +32,24 @@ internal fun needsRemoteReveal(source: String): Boolean {
 internal class RemoteBranches(private val parent: Map<Int, Int>) {
     private val children = parent.keys.groupBy { parent[it] }
 
+    // Preorder follows the server's sibling order and keeps orphans readable.
+    // Use a visited set and explicit stack for cycles and very deep branches.
+    fun ordered(): Map<Int, Int> {
+        val result = linkedMapOf<Int, Int>()
+        val pending = ArrayDeque<Pair<Int, Int>>()
+        for (start in parent.keys.filter { parent[it] !in parent } + parent.keys) {
+            if (start in result) continue
+            pending.addLast(start to 0)
+            while (pending.isNotEmpty()) {
+                val (id, depth) = pending.removeLast()
+                if (id in result) continue
+                result[id] = depth
+                for (child in children[id].orEmpty().asReversed()) pending.addLast(child to depth + 1)
+            }
+        }
+        return result
+    }
+
     fun root(id: Int): Int {
         val visited = mutableSetOf<Int>()
         var current = id

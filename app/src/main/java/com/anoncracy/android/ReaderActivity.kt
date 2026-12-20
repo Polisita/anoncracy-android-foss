@@ -152,7 +152,11 @@ private fun Reader(
     val screen = stack.lastOrNull()
     val selected = screen?.post
     val focusedComment = screen?.comment
-    val overlay = screen?.overlay.orEmpty()
+    // Remote identifiers must never be sent to native history, views, or moderation.
+    val remote = screen?.overlay?.takeIf { it.startsWith("federated/") }
+        ?.substringAfter('/')?.toIntOrNull()?.takeIf { it > 0 }
+    val overlay = if (remote == null) screen?.overlay.orEmpty() else ""
+    val readingPost = selected != null || remote != null
     var initialContext by remember { mutableStateOf<CommentContext?>(null) }
     var pendingVisit by rememberSaveable { mutableStateOf<Int?>(null) }
     var mode by rememberSaveable { mutableStateOf(if (member == null) "Popular" else "Home") }
@@ -318,6 +322,8 @@ private fun Reader(
     val voteTarget = LocalVoteReturn.current
     LaunchedEffect(voteTarget) {
         if (voteTarget?.local == true) navigate(ReaderScreen(post = voteTarget.post), 0)
+        else if (voteTarget != null && member != null) navigate(
+            ReaderScreen(overlay = "federated/${voteTarget.post}", comment = voteTarget.comment), 0)
     }
     if (screen != null && overlay.isNotEmpty()) {
         val dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
@@ -405,7 +411,7 @@ private fun Reader(
         BackHandler(menu.isOpen) { navigation.launch { menu.close() } }
         ModalNavigationDrawer(
             drawerState = menu,
-            gesturesEnabled = menu.isOpen || (selected == null && (member == null || mode == "Home")),
+            gesturesEnabled = menu.isOpen || (!readingPost && (member == null || mode == "Home")),
             drawerContent = {
                 ModalDrawerSheet(Modifier.width(minOf(maxWidth * .83f, 340.dp))) {
                     LazyColumn {
@@ -435,7 +441,7 @@ private fun Reader(
             },
         ) {
             Row {
-                if (wide || selected == null) {
+                if (wide || !readingPost) {
                     Column(Modifier.weight(1f)) {
                         var reading by remember(mode, selected) { mutableStateOf(false) }
                         val headerScroll = remember(timeline, selected) {
@@ -501,7 +507,9 @@ private fun Reader(
                             items(feed, key = { it.local?.id ?: "fed-" + it.remote!!.getInt("id") }) { entry ->
                                 val post = entry.local
                                 if (post == null) {
-                                    RemoteCard(entry.remote!!)
+                                    RemoteCard(entry.remote!!) { thread ->
+                                        navigate(ReaderScreen(overlay = "federated/$thread", fromFeed = true), 0)
+                                    }
                                     return@items
                                 }
                                 Column(
@@ -572,6 +580,16 @@ private fun Reader(
                                 TextButton(onClick = { show("elections") }) { Text("Elections") }
                             }
                         }
+                    }
+                }
+                if (remote != null && screen != null) {
+                    if (wide) VerticalDivider()
+                    screens.SaveableStateProvider(screen.key) {
+                        if (federation.enabled) RemotePane(api, remote,
+                            Modifier.weight(if (wide) 1.25f else 1f)
+                                .readerSwipe(screen.key, forward = true, dismiss = true) { back() },
+                            close, if (fitsTwoPanes) ({ choosingLayout = true }) else null, screen.comment)
+                        else DiscussionHeader(close)
                     }
                 }
                 selected?.let { id ->
@@ -689,9 +707,6 @@ private fun MemberReader(startup: ReaderStartup, onReady: () -> Unit) {
         }) {
         key(verified?.id, verified.nsfw) {
             FederationSession(api, verified) {
-            voteReturn?.takeIf { !it.local && verified != null }?.let {
-                RemoteDialog(api, it.post) { voteReturn = null }
-            }
             Reader(
                 startup,
                 api,

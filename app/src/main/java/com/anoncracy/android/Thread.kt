@@ -2,6 +2,9 @@
 
 package com.anoncracy.android
 
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.verticalScroll
@@ -205,14 +208,7 @@ internal fun Thread(
     var viewed by remember(post, member) { mutableStateOf(false) }
     val covered = post?.sensitive == true && member.nsfw != SensitiveChoice.Show && !viewed
     Column(modifier) {
-        Row {
-            TextButton(onClick = close) { Text("Back to feed") }
-            if (focusedId != null) TextButton(onClick = showDiscussion) { Text("View full discussion") }
-            if (chooseLayout != null && focusedId == null) {
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = chooseLayout) { Text("Reader layout") }
-            }
-        }
+        DiscussionHeader(close, focusedId != null, showDiscussion, chooseLayout)
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (error.isNotEmpty())
             TextButton(onClick = { attempt++ }) { Text("Retry loading discussion") }
@@ -372,7 +368,7 @@ internal fun Thread(
                     key = { it.comment?.id?.toString() ?: "more-${it.parent}" },
                 ) { row ->
                     Column(
-                        Modifier.fillMaxWidth().padding(start = (row.depth.coerceAtMost(5) * 10).dp)
+                        Modifier.fillMaxWidth().discussionIndent(row.depth)
                             .then(if (target != null && row.comment?.id == target)
                                 Modifier.background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .45f),
                                     MaterialTheme.shapes.small) else Modifier)
@@ -412,11 +408,7 @@ internal fun Thread(
                             if (!folded) {
                                 Text(c.body, gestures.padding(vertical = 6.dp))
                                 ViewCount(counts[c.id])
-                                Row(
-                                    modifier = Modifier.readerActionScroll(),
-                                    verticalAlignment =
-                                        androidx.compose.ui.Alignment.CenterVertically,
-                                ) {
+                                DiscussionActions {
                                     TextButton(onClick = { open(c.id) }) { Text("Reply") }
                                     Reactions(api, "comments", c.id, c.reactions, member, signIn)
                                     if (c.visible)
@@ -578,7 +570,7 @@ private fun DiscussionSearch(api: PublicReader, id: Int, close: () -> Unit, open
 }
 
 @Composable
-private fun Composer(
+internal fun Composer(
     api: PublicReader,
     member: Int,
     post: Int,
@@ -588,9 +580,14 @@ private fun Composer(
     contextBody: String?,
     close: () -> Unit,
     sent: (String) -> Unit,
+    remoteBase: String? = null,
 ) {
-    val name = "draft-$member-$post-$parent"
-    val draft = remember { JSONObject(api.vault.get(name) ?: "{}") }
+    val name = if (remoteBase == null) "draft-$member-$post-$parent"
+        else remoteDraftKey(member, remoteBase, parent.takeIf { it != 0 })
+    val draft = remember(name) {
+        if (remoteBase == null) JSONObject(api.vault.get(name) ?: "{}")
+        else JSONObject().put("text", api.vault.get(name).orEmpty())
+    }
     var field by remember { mutableStateOf(TextFieldValue(draft.optString("text"))) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var discard by remember { mutableStateOf(false) }
@@ -600,7 +597,7 @@ private fun Composer(
     fun edit(value: TextFieldValue) {
         if (value.text != field.text) {
             draft.put("text", value.text).put("key", UUID.randomUUID().toString())
-            api.vault.put(name, draft.toString())
+            api.vault.put(name, if (remoteBase == null) draft.toString() else value.text.ifEmpty { null })
         }
         field = value
     }
@@ -694,8 +691,12 @@ private fun Composer(
                                     scope.launch {
                                         busy = true
                                         try {
-                                            val msg =
-                                                api.reply(
+                                            val msg = if (remoteBase != null) {
+                                                val payload = JSONObject().put("content", field.text.trim())
+                                                if (parent != 0) payload.put("parent_id", parent)
+                                                api.call("$remoteBase/replies", body = payload)
+                                                "Reply sent"
+                                            } else api.reply(
                                                     post,
                                                     parent.takeIf { it != 0 },
                                                     field.text.trim(),
@@ -741,7 +742,7 @@ private fun Composer(
 }
 
 @Composable
-private fun JumpControl(enabled: Boolean, jump: () -> Unit) {
+internal fun JumpControl(enabled: Boolean, jump: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     val prefs = androidx.compose.ui.platform.LocalContext.current
         .getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE)
@@ -793,4 +794,37 @@ private fun ComposerGrip(expanded: Boolean, enabled: Boolean, resize: (Boolean) 
             translationY = (distance * .14f).coerceIn(-10.dp.toPx(), 10.dp.toPx())
         }, shape = CircleShape, color = MaterialTheme.colorScheme.outline) {}
     }
+}
+
+@Composable
+internal fun DiscussionHeader(close: () -> Unit, focused: Boolean = false,
+                              showDiscussion: () -> Unit = {}, chooseLayout: (() -> Unit)? = null) {
+        Row {
+            TextButton(onClick = close) { Text("Back to feed") }
+            if (focused) TextButton(onClick = showDiscussion) { Text("View full discussion") }
+            if (chooseLayout != null && !focused) {
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = chooseLayout) { Text("Reader layout") }
+            }
+        }
+}
+
+@Composable
+internal fun DiscussionActions(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.readerActionScroll(), verticalAlignment = Alignment.CenterVertically, content = content)
+}
+
+
+@Composable
+internal fun Modifier.discussionIndent(depth: Int): Modifier {
+    val level = depth.coerceIn(0, 4)
+    val guide = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+    val quiet = MaterialTheme.colorScheme.outlineVariant
+    return drawBehind {
+        for (d in 0 until level) {
+            val left = (7 + 14 * d).dp.toPx()
+            val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr) left else size.width - left
+            drawLine(if (d + 1 == level) guide else quiet, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+        }
+    }.padding(start = (level * 14).dp)
 }

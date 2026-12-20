@@ -1,0 +1,1 @@
+Federated discussions now use the standard thread controls. Swipe back, collapse replies, and return to a saved draft in the same conversation. Improved two-pane navigation on foldable devices.
