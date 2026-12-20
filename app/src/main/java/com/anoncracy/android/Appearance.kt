@@ -54,6 +54,16 @@ internal class ThemeSelection(private val preferences: SharedPreferences) {
     var current by mutableStateOf(Appearance.from(preferences.getString("theme", null)))
         private set
 
+    fun localPurple(memberId: Int) = preferences.getBoolean("purple.$memberId", false)
+
+    fun choose(memberId: Int, value: Appearance) {
+        val key = "purple.$memberId"
+        val edit = preferences.edit()
+        if (value == Appearance.Purple) edit.putBoolean(key, true) else edit.remove(key)
+        edit.putString("theme", value.wire).apply()
+        current = value
+    }
+
     fun apply(value: Appearance) {
         current = value
         preferences.edit().putString("theme", value.wire).apply()
@@ -72,6 +82,10 @@ internal fun AppearancePicker(api: PublicReader, member: Member?, open: Boolean,
     val scope = rememberCoroutineScope()
     LaunchedEffect(member?.id) {
         if (member != null) {
+            if (selection.localPurple(member.id)) {
+                selection.apply(Appearance.Purple)
+                return@LaunchedEffect
+            }
             try {
                 val saved = api.call("me/preferences").optString("theme")
                 if (!edited && saved.isNotBlank()) selection.apply(Appearance.from(saved))
@@ -98,13 +112,16 @@ internal fun AppearancePicker(api: PublicReader, member: Member?, open: Boolean,
                                 if (member == null) {
                                     selection.apply(item)
                                     dismiss()
+                                } else if (item == Appearance.Purple) {
+                                    selection.choose(member.id, item)
+                                    dismiss()
                                 } else {
                                     saving = true
                                     scope.launch {
                                         try {
                                             val result = api.call("me/preferences",
                                                 body = JSONObject().put("theme", item.wire), method = "PUT")
-                                            selection.apply(Appearance.from(result.optString("theme", item.wire)))
+                                            selection.choose(member.id, Appearance.from(result.optString("theme", item.wire)))
                                             dismiss()
                                         } catch (e: CancellationException) {
                                             throw e
