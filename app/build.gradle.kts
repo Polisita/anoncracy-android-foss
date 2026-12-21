@@ -1,5 +1,5 @@
 plugins {
-    id("com.android.application") version "8.10.1"
+    id("com.android.application") version "8.13.2"
     id("org.jetbrains.kotlin.android") version "2.1.21"
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.21"
 }
@@ -20,8 +20,15 @@ android {
         applicationId = "com.anoncracy.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 41
-        versionName = "1.0.20"
+        versionCode = 42
+        versionName = "1.0.21"
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
     }
     buildFeatures { compose = true; buildConfig = true }
 }

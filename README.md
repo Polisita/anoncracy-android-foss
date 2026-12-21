@@ -13,11 +13,12 @@ Back buttons and Android system Back remain available.
 
 ## Build from source
 
-Use a JDK 17 installation, Android SDK platform 36 and Gradle 8.11.1.
+Use a JDK 17 installation, Android SDK platform 36 and Gradle 8.13.
 Set ANDROID_HOME to your SDK directory. From the repository root run
 
     gradle :app:assembleRelease
 
+Release builds use R8 with optimized default rules and resource shrinking.
 The unsigned file is app/build/outputs/apk/release/app-release-unsigned.apk.
 For local testing run `gradle :app:assembleDebug`. This source distribution
 does not include a signing key, wrapper binaries or server software. It

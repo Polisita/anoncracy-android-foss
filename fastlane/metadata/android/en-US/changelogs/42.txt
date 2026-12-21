@@ -1,0 +1,1 @@
+Reduced the app’s download size by removing unused code and resources.
