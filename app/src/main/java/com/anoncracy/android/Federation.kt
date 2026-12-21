@@ -169,7 +169,34 @@ private fun decodePreview(raw: String): android.graphics.Bitmap? {
 }
 
 @Composable
-private fun FederationPreview(post: JSONObject, detail: Boolean = false) {
+private fun PeerLinks(post: JSONObject, detail: Boolean) {
+    if (!post.safeRemote()) return
+    val original = peerDestination(post.string("canonical_url"), true)
+    val article = peerDestination(post.string("url"))?.takeUnless { it.url == original?.url }
+    val target = article ?: original
+    val browser = androidx.compose.ui.platform.LocalUriHandler.current
+    var unavailable by remember(target) { mutableStateOf(false) }
+    fun launchLink(link: PeerDestination) {
+        try {
+            browser.openUri(link.url)
+            unavailable = false
+        } catch (_: IllegalArgumentException) {
+            unavailable = true
+        } catch (_: SecurityException) {
+            unavailable = true
+        }
+    }
+    FederationPreview(post, detail, target) { launchLink(it) }
+    for (link in listOfNotNull(article, original)) {
+        TextButton(onClick = { launchLink(link) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text(link.label)
+        }
+    }
+    if (unavailable) Text("No browser available to open this link.")
+}
+
+@Composable
+private fun FederationPreview(post: JSONObject, detail: Boolean, target: PeerDestination?, open: (PeerDestination) -> Unit) {
     val raw = post.opt("preview_image") as? String ?: return
     if (!post.safeRemote()) return
     key(raw) {
@@ -177,9 +204,19 @@ private fun FederationPreview(post: JSONObject, detail: Boolean = false) {
             value = withContext(Dispatchers.Default) { decodePreview(raw) }
         }
         preview?.let {
-            Image(it.asImageBitmap(), "Fediverse image preview",
-                Modifier.fillMaxWidth().wrapContentWidth().heightIn(max = if (detail) 420.dp else 220.dp)
-                    .aspectRatio(it.width.toFloat() / it.height), contentScale = ContentScale.Fit)
+            val tap = if (target == null) Modifier else Modifier.clickable { open(target) }
+            Box(Modifier.fillMaxWidth().wrapContentWidth().heightIn(max = if (detail) 420.dp else 220.dp)
+                .aspectRatio(it.width.toFloat() / it.height).then(tap),
+                contentAlignment = androidx.compose.ui.Alignment.Center) {
+                Image(it.asImageBitmap(), target?.label?.plus(" preview") ?: "Fediverse image preview",
+                    Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                if (target?.video == true) {
+                    Surface(shape = androidx.compose.foundation.shape.CircleShape,
+                        color = androidx.compose.ui.graphics.Color.Black.copy(alpha = .72f)) {
+                        Text("▶", color = androidx.compose.ui.graphics.Color.White, modifier = Modifier.padding(14.dp))
+                    }
+                }
+            }
         }
     }
 }
@@ -207,7 +244,7 @@ private class RemoteDisclosure(obj: JSONObject) {
 
 @Composable
 private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment: Boolean = false,
-                          card: Boolean = false, gestures: Modifier = Modifier, after: @Composable () -> Unit = {}) {
+                          card: Boolean = false, gestures: Modifier = Modifier) {
     val body = obj.string("content")
     if (!comment && (!disclosure.coversTitle || !disclosure.hidden)) Text(obj.string("title"), if (card || disclosure.hidden) Modifier else gestures,
         style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall)
@@ -215,9 +252,9 @@ private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment
         TextButton({ disclosure.hidden = false }) { Text("Reveal spoiler") }
         return
     }
+    if (!comment && !card) PeerLinks(obj, detail = true)
     if (body.isNotBlank()) Text(body, gestures, maxLines = if (card) 3 else Int.MAX_VALUE)
-    if (!comment) FederationPreview(obj, detail = !card)
-    after()
+    if (!comment && card) PeerLinks(obj, detail = false)
 }
 
 @Composable
@@ -454,21 +491,7 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
             return@Column
         }
         RemoteContent(obj, disclosure, comment = comment,
-            gestures = gestures.padding(vertical = 5.dp)) {
-            if (!comment) originalDiscussion(obj.string("canonical_url"))?.let { destination ->
-                val links = androidx.compose.ui.platform.LocalUriHandler.current
-                var unavailable by remember(destination) { mutableStateOf(false) }
-                TextButton(onClick = {
-                    try {
-                        links.openUri(destination)
-                        unavailable = false
-                    } catch (_: IllegalArgumentException) {
-                        unavailable = true
-                    }
-                }) { Text("View original") }
-                if (unavailable) Text("No browser available to open this link.")
-            }
-        }
+            gestures = gestures.padding(vertical = 5.dp))
         if (!comment) {
             FederationCounts(obj)
             if (viewer.canVoteHere()) Text("Voting shares your fediverse address with the other server.",
