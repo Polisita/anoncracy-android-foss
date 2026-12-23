@@ -1,0 +1,1 @@
+Improved swipe navigation in discussions and quick downward flicks to close photos on phones and foldables.

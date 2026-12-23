@@ -20,8 +20,8 @@ android {
         applicationId = "com.anoncracy.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 42
-        versionName = "1.0.21"
+        versionCode = 43
+        versionName = "1.0.22"
     }
     buildTypes {
         release {

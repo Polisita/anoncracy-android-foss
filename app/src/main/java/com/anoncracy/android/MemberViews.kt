@@ -30,13 +30,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-internal fun JSONObject.string(key: String) = if (isNull(key)) "" else optString(key)
-
-internal fun JSONObject.items(key: String = "items"): List<JSONObject> {
-    val array = optJSONArray(key) ?: return emptyList()
-    return (0 until array.length()).mapNotNull { array.optJSONObject(it) }
-}
-
 internal data class Vote(val score: Int, val direction: Int)
 
 internal fun JSONObject.vote() = Vote(optInt("score"), optInt("user_vote"))
@@ -210,17 +203,16 @@ internal fun Pages(
     favoriteCommunityIds: Set<Int>? = null,
     rankedItemId: String? = null,
     resolvedFeedSort: String? = null,
-    federationCommunity: Int? = null,
     onPage: (JSONObject) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
     row: @Composable (JSONObject) -> Unit,
 ) {
-    key(path, query, favoriteCommunityIds != null) {
+    val federation = LocalFederation.current
+    key(path, query, favoriteCommunityIds != null, federation.viewer?.id) {
         var cursor by remember { mutableStateOf<Pair<String, String>?>(null) }
         var next by remember { mutableStateOf<Pair<String, String>?>(null) }
-        val federation = LocalFederation.current
-        var lastDate by remember { mutableStateOf("") }
-        var candidates by remember { mutableStateOf(emptyList<JSONObject>()) }
+        var itemIds by remember { mutableStateOf(emptyList<Int>()) }
+        var ordered by remember { mutableStateOf(emptyList<FeedEntry<JSONObject>>()) }
         var records by remember { mutableStateOf(emptyList<JSONObject>()) }
         // Restore the visible rows from the current authenticated API. Saving just
         // the page depth avoids retaining private records, reveals or stale cursors.
@@ -235,11 +227,11 @@ internal fun Pages(
             loading = true
             try {
                 val seenIds = if (cursor != null && rankedItemId != null) {
-                    records.filter(filter).map { it.optInt(rankedItemId) }
+                    if (path == "feed") itemIds.joinToString(",") else records.filter(filter).map { it.optInt(rankedItemId) }
                         .filter { it in 1..999999999 }.takeLast(200).joinToString(",")
                 } else ""
                 val pageQuery = if (cursor != null && resolvedFeedSort != null && "default_sort" in query)
-                    query - "default_sort" + ("sort" to resolvedFeedSort)
+                    query - "default_sort" + mapOf("sort" to resolvedFeedSort, "period" to "all")
                 else query
                 val page =
                     api.call(
@@ -247,14 +239,12 @@ internal fun Pages(
                         pageQuery + (if (seenIds.isEmpty()) emptyMap() else mapOf("after_ids" to seenIds)) +
                             listOfNotNull(cursor).toMap(),
                     )
-                if (federationCommunity != null) {
+                if (path == "feed") {
                     val batch = page.items()
-                    val window = FeedWindow(batch.count(filter), batch.size,
-                        batch.lastOrNull()?.string("created_at").orEmpty(), page.string("next_cursor").isNotEmpty())
-                    candidates = remotePage(api, federation, "community", page.string("sort").ifBlank { resolvedFeedSort.orEmpty() },
-                        window, if (cursor == null) null else lastDate,
-                        if (cursor == null) emptyList() else candidates, federationCommunity)
-                    lastDate = window.last
+                    federation.acceptFeedStatus(page.feedFlag())
+                    val entries = page.orderedFeed(batch) { it.getInt("post_id") }
+                    ordered = ordered.appending(entries) { it.getInt("post_id") }
+                    itemIds = (itemIds + batch.map { it.getInt("post_id") }).takeLast(200)
                 }
                 onPage(page)
                 val searchId = if (path == "search") when (query["type"]) {
@@ -264,7 +254,7 @@ internal fun Pages(
                     "people" -> "user_id"
                     else -> null
                 } else null
-                records =
+                if (path != "feed") records =
                     (records +
                             page.items("pinned") +
                             page.items("summaries").ifEmpty {
@@ -306,24 +296,23 @@ internal fun Pages(
                         it.optInt("community_id") in favoriteCommunityIds
                     }
         val recheckFederation = LocalFederation.current.recheck
-        val remote = if (federation.enabled) candidates else emptyList()
-        val feed = remember(visible, remote, resolvedFeedSort, query) {
-            interleave(visible, remote, resolvedFeedSort, query["period"] ?: "all") { it.signal(false) }
-        }
+        val feed = if (path == "feed") ordered.filter { entry ->
+            entry.local?.let(filter) ?: federation.enabled
+        } else visible.map { FeedEntry(it, null) }
         // A temporary loading row would clamp a restored list position to zero.
         if (loaded < depth) {
             if (failed) TextButton(onClick = { attempt++ }) { Text("Retry loading") }
             else LinearProgressIndicator()
         } else LazyColumn(state = position) {
             if (header != null) item { header() }
-            items(feed) {
+            items(feed, key = if (path == "feed") { entry -> entry.key { it.getInt("post_id") } } else null) {
                 if (it.local != null) row(it.local) else RemoteCard(it.remote!!)
                 HorizontalDivider()
             }
             item {
                 when {
                     failed -> TextButton(onClick = {
-                        if (federationCommunity != null) recheckFederation()
+                        if (path == "feed") recheckFederation()
                         attempt++
                     }) { Text("Retry loading") }
                     loading -> LinearProgressIndicator()

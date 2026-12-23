@@ -98,9 +98,9 @@ private class ReaderStartup(
 }
 
 private class FeedTimeline(val position: LazyListState) {
-    var posts by mutableStateOf(emptyList<Post>())
-    var lastDate = ""
-    var remote by mutableStateOf(emptyList<org.json.JSONObject>())
+    var entries by mutableStateOf(emptyList<FeedEntry<Post>>())
+    val posts get() = entries.mapNotNull { it.local }
+    var itemIds = emptyList<Int>()
     var sort: String? = null
     var next by mutableStateOf<String?>(null)
     var cursor by mutableStateOf<String?>(null)
@@ -159,7 +159,7 @@ private fun Reader(
     val readingPost = selected != null || remote != null
     var initialContext by remember { mutableStateOf<CommentContext?>(null) }
     var pendingVisit by rememberSaveable { mutableStateOf<Int?>(null) }
-    var mode by rememberSaveable { mutableStateOf(if (member == null) "Popular" else "Home") }
+    var mode by rememberSaveable { mutableStateOf(if (member?.hasMemberships == true) "Home" else "Popular") }
     val menu = rememberDrawerState(DrawerValue.Closed)
     val navigation = rememberCoroutineScope()
     val preferences =
@@ -232,17 +232,14 @@ private fun Reader(
         failed = false
         try {
             if (refreshing && member != null && !refreshAccount()) return@LaunchedEffect
-            val previous = if (cursor == null) emptyList() else timeline.posts
+            val previous = if (cursor == null) emptyList() else timeline.itemIds
             val initial = if (cursor == null && timeline.sort == null) startup.take(mode) else null
             val page = (initial ?: api.feed(cursor, mode, timeline.sort, previous)).forViewer(member)
-            val window = FeedWindow(page.posts.count { !filters.hides(it) }, page.rawCount, page.lastDate, page.next != null)
-            val candidates = remotePage(api, federation, mode.lowercase(), page.sort, window,
-                if (cursor == null) null else timeline.lastDate,
-                if (cursor == null) emptyList() else timeline.remote)
-            timeline.lastDate = window.last
-            timeline.remote = candidates
+            federation.acceptFeedStatus(page.enabled)
+            val prior = if (cursor == null) emptyList() else timeline.entries
+            timeline.entries = prior.appending(page.entries) { it.id }
+            timeline.itemIds = (previous + page.itemIds).takeLast(200)
             timeline.sort = page.sort
-            timeline.posts = (previous + page.posts).distinctBy { it.id }
             timeline.next = page.next?.takeUnless { it == cursor }
             timeline.lastCursor = cursor
             timeline.loaded = true
@@ -278,7 +275,11 @@ private fun Reader(
         if (screen != null) navigate(null, stack.lastIndex)
     }
     val close = { navigate(null, 0) }
-    val openFeedPost: (Int) -> Unit = { navigate(ReaderScreen(post = it, fromFeed = true), 0) }
+    fun openFeedPost(target: FeedTarget) {
+        val destination = if (target.remote) ReaderScreen(overlay = "federated/${target.id}", fromFeed = true)
+            else ReaderScreen(post = target.id, fromFeed = true)
+        navigate(destination, 0)
+    }
     val openPost: (Int) -> Unit = { navigate(ReaderScreen(post = it)) }
     val openComment: (Int, Int) -> Unit = { post, comment ->
         navigate(ReaderScreen(post = post, comment = comment))
@@ -405,6 +406,19 @@ private fun Reader(
             }
         }
     }
+    val feed = timeline.entries.filter { entry ->
+        entry.local?.let { !filters.hides(it) } ?: federation.enabled
+    }
+    val current = when {
+        screen?.fromFeed != true -> null
+        selected != null -> FeedTarget(selected, remote = false)
+        remote != null -> FeedTarget(remote, remote = true)
+        else -> null
+    }
+    val titlePager = if (current == null) Modifier else {
+        val (previous, next) = feed.neighbors(current) { it.id }
+        Modifier.feedPager(current, previous, next, ::openFeedPost)
+    }
     BoxWithConstraints(Modifier.safeDrawingPadding().fillMaxSize()) {
         val fitsTwoPanes = maxWidth >= 720.dp
         val wide = fitsTwoPanes && sideBySide
@@ -497,24 +511,18 @@ private fun Reader(
                                 attempt++
                             }
                         }) {
-                        val local = timeline.posts.filterNot(filters::hides)
-                        val remote = if (federation.enabled && (local.isNotEmpty() || timeline.posts.isEmpty()))
-                            timeline.remote else emptyList()
-                        val feed = remember(local, remote, timeline.sort) {
-                            interleave(local, remote, timeline.sort) { FeedSignal(it.vote.score, it.commentCount, it.createdAt) }
-                        }
                         LazyColumn(Modifier.fillMaxSize().nestedScroll(headerScroll).then(swipe), state = timeline.position) {
                             items(feed, key = { it.local?.id ?: "fed-" + it.remote!!.getInt("id") }) { entry ->
                                 val post = entry.local
                                 if (post == null) {
                                     RemoteCard(entry.remote!!) { thread ->
-                                        navigate(ReaderScreen(overlay = "federated/$thread", fromFeed = true), 0)
+                                        openFeedPost(FeedTarget(thread, remote = true))
                                     }
                                     return@items
                                 }
                                 Column(
                                     Modifier.fillMaxWidth()
-                                        .clickable { openFeedPost(post.id) }
+                                        .clickable { openFeedPost(FeedTarget(post.id, remote = false)) }
                                         .padding(16.dp)
                                 ) {
                                     Text(
@@ -588,14 +596,12 @@ private fun Reader(
                         if (federation.enabled) RemotePane(api, remote,
                             Modifier.weight(if (wide) 1.25f else 1f)
                                 .readerSwipe(screen.key, forward = true, dismiss = true) { back() },
-                            close, if (fitsTwoPanes) ({ choosingLayout = true }) else null, screen.comment)
+                            close, if (fitsTwoPanes) ({ choosingLayout = true }) else null, screen.comment, titlePager)
                         else DiscussionHeader(close)
                     }
                 }
                 selected?.let { id ->
                     if (wide) VerticalDivider()
-                    val sequence = timeline.posts.filterNot(filters::hides)
-                    val current = if (screen.fromFeed) sequence.indexOfFirst { it.id == id } else -1
                     screens.SaveableStateProvider(screen.key) {
                         CompositionLocalProvider(LocalMarkRequest provides { marking = it }) {
                         Thread(
@@ -609,9 +615,7 @@ private fun Reader(
                             votes,
                             { show("profile/" + it) },
                             openPost,
-                            openFeedPost,
-                            if (current > 0) sequence[current - 1].id else null,
-                            if (current >= 0) sequence.getOrNull(current + 1)?.id else null,
+                            titlePager,
                             focusedComment,
                             initialContext,
                             { replace(screen.copy(comment = null)) },

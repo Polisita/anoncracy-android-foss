@@ -87,9 +87,7 @@ internal fun Thread(
     votes: VoteStore,
     profile: (String) -> Unit,
     openPost: (Int) -> Unit,
-    pagePost: (Int) -> Unit,
-    previous: Int?,
-    next: Int?,
+    titlePager: Modifier,
     focusedId: Int?,
     initialContext: CommentContext?,
     showDiscussion: () -> Unit,
@@ -306,17 +304,7 @@ internal fun Thread(
                         AuthorLink(current.author, current.authorIsModerator, profile)
                         ViewCount(counts[0])
                     }
-                    val pager = if (previous == null && next == null) Modifier else Modifier
-                        .readerSwipe(id, forward = next != null, backward = previous != null) { back ->
-                            (if (back) previous else next)?.let(pagePost)
-                        }
-                        .semantics {
-                            customActions = listOfNotNull(
-                                previous?.let { CustomAccessibilityAction("Previous post") { pagePost(it); true } },
-                                next?.let { CustomAccessibilityAction("Next post") { pagePost(it); true } },
-                            )
-                        }
-                    Text(current.title, Modifier.fillMaxWidth().heightIn(min = 48.dp).then(pager),
+                    Text(current.title, Modifier.fillMaxWidth().heightIn(min = 48.dp).then(titlePager),
                         style = MaterialTheme.typography.headlineSmall)
                     ImagePreviews(api, current, previewOnly = false) { galleryPage = it }
                     current.article?.let { article ->

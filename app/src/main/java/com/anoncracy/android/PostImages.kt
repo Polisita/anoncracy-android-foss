@@ -142,6 +142,7 @@ internal fun PostGallery(api: PublicReader, post: Post, selected: Int, select: (
                                         val velocity = if (start.type == PointerType.Touch) VelocityTracker() else null
                                         velocity?.addPosition(start.uptimeMillis, start.position)
                                         var lastMove = start.uptimeMillis
+                                        var peakPull = 0f
                                         while (true) {
                                             val event = awaitPointerEvent()
                                             val change = event.changes.singleOrNull() ?: break
@@ -155,7 +156,8 @@ internal fun PostGallery(api: PublicReader, post: Post, selected: Int, select: (
                                                 val dismiss = dismissGalleryOnLift(
                                                     tracking = tracking, zoomed = scale != 1f,
                                                     horizontal = delta.x / density, down = delta.y / density,
-                                                    priorDown = pull / density, height = size.height / density,
+                                                    priorDown = pull / density, peakDown = peakPull / density,
+                                                    height = size.height / density,
                                                     slop = viewConfiguration.touchSlop / density,
                                                     velocity = velocity?.calculateVelocity()?.y?.div(density),
                                                     elapsedMillis = change.uptimeMillis - start.uptimeMillis,
@@ -175,6 +177,7 @@ internal fun PostGallery(api: PublicReader, post: Post, selected: Int, select: (
                                             }
                                             change.consume()
                                             pull = delta.y.coerceAtLeast(0f)
+                                            peakPull = maxOf(peakPull, pull)
                                         }
                                         tracking = false
                                         pull = 0f

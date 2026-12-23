@@ -66,12 +66,16 @@ internal fun SavedPosts(
     signIn: () -> Unit,
     open: (Int) -> Unit,
 ) {
-    var resolvedSort by remember(member?.id) { mutableStateOf("saved") }
+    if (member == null) {
+        TextButton(onClick = signIn) { Text("Sign in to see saved posts") }
+        return
+    }
+    var resolvedSort by remember(member.id) { mutableStateOf("saved") }
     Text("Saved", Modifier.padding(16.dp), style = MaterialTheme.typography.headlineSmall)
     Pages(
         api,
         "feed",
-        mapOf("saved" to "true", "default_sort" to "saved", "limit" to "30"),
+        mapOf("saved" to "true", "sort" to "saved", "unified" to "true", "limit" to "20"),
         "No saved posts",
         resolvedFeedSort = resolvedSort,
         rankedItemId = if (resolvedSort in listOf("new", "saved", "relevance")) null else "post_id",
@@ -600,16 +604,16 @@ internal fun CommunityPage(
                         "feed",
                         buildMap {
                             put("community_id", id.toString())
-                            put("limit", "30")
+                            put("unified", "true")
+                            put("limit", "20")
                             if (sort == "Default order") put("default_sort", "hot")
                             else put("sort", sort.lowercase())
-                            if (period != "all") put("period", period)
+                            if (sort != "Default order") put("period", period)
                         },
                         "No posts",
                         filter = { with(api) { it.visible(member.nsfw) } },
                         rankedItemId = if (effectiveSort == "New") null else "post_id",
                         resolvedFeedSort = effectiveSort.lowercase(),
-                        federationCommunity = id,
                         header = {
                             if (pinned.isNotEmpty() || pinsUnavailable) {
                                 Column {

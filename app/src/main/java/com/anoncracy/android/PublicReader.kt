@@ -48,7 +48,7 @@ internal data class Post(
     val markedByModerator: Boolean = false,
 )
 
-internal data class FeedPage(val posts: List<Post>, val next: String?, val sort: String, val rawCount: Int, val lastDate: String)
+internal data class FeedPage(val entries: List<FeedEntry<Post>>, val next: String?, val sort: String, val itemIds: List<Int>, val enabled: Boolean?)
 
 internal data class Member(
     val id: Int,
@@ -57,6 +57,7 @@ internal data class Member(
     val emailVerified: Boolean,
     val siteAdmin: Boolean = false,
     val sensitiveChoice: SensitiveChoice = SensitiveChoice.Hide,
+    val hasMemberships: Boolean = false,
 )
 
 internal data class Comment(
@@ -241,6 +242,7 @@ internal class PublicReader(context: Context, base: String) {
             optBoolean("is_verified"),
             optBoolean("is_site_admin"),
             sensitiveChoice(),
+            optBoolean("has_memberships"),
         )
 
     suspend fun restore() = call("auth/me").member()
@@ -370,30 +372,17 @@ internal class PublicReader(context: Context, base: String) {
     // The startup request overlaps session restore. Decode rows only when that session is known.
     inner class FeedResponse(private val page: JSONObject, private val fallback: String) {
         fun forViewer(member: Member?) = FeedPage(
-            page.getJSONArray("items").objects().filter { it.visible(member.nsfw) }.map { it.post() },
+            page.orderedFeed(page.items().filter { it.visible(member.nsfw) }.map { it.post() }) { it.id },
             page.text("next_cursor").ifBlank { null },
             page.text("sort").ifBlank { fallback },
-            page.getJSONArray("items").length(),
-            page.items().lastOrNull()?.string("created_at").orEmpty(),
+            page.items().map { it.getInt("post_id") },
+            page.feedFlag(),
         )
     }
 
-    suspend fun feed(cursor: String?, mode: String, effectiveSort: String?, previous: List<Post>): FeedResponse {
-        val fallback = if (mode == "Popular") "hot" else "best"
-        val order = effectiveSort ?: fallback
-        val q = mutableMapOf("limit" to if (cursor == null) "16" else "30")
-        if (mode != "Popular") q["following"] = "true"
-        if (mode == "Home") q["home_fill"] = "true"
-        if (cursor == null) q["default_sort"] = fallback
-        else {
-            q["sort"] = order
-            q["cursor"] = cursor
-            if (order !in listOf("new", "saved", "relevance")) {
-                val seen = previous.map { it.id }.filter { it in 1..999999999 }.takeLast(200)
-                if (seen.isNotEmpty()) q["after_ids"] = seen.joinToString(",")
-            }
-        }
-        return FeedResponse(call("feed", q), order)
+    suspend fun feed(cursor: String?, mode: String, effectiveSort: String?, previous: List<Int>): FeedResponse {
+        val order = effectiveSort ?: if (mode == "Popular") "hot" else "best"
+        return FeedResponse(call("feed", frontQuery(mode, order, cursor, previous)), order)
     }
 
     private fun JSONObject.comment(): Comment {

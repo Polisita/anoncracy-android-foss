@@ -15,6 +15,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -31,6 +34,23 @@ import kotlin.math.sign
 internal fun Modifier.readerActionScroll(): Modifier {
     val state = rememberScrollState()
     return horizontalScroll(state, enabled = state.maxValue > 0)
+}
+
+internal fun Modifier.feedPager(
+    current: FeedTarget,
+    previous: FeedTarget?,
+    next: FeedTarget?,
+    open: (FeedTarget) -> Unit,
+): Modifier {
+    if (previous == null && next == null) return this
+    return readerSwipe(current, forward = next != null, backward = previous != null) { back ->
+        (if (back) previous else next)?.let(open)
+    }.semantics {
+        customActions = listOfNotNull(
+            previous?.let { CustomAccessibilityAction("Previous post") { open(it); true } },
+            next?.let { CustomAccessibilityAction("Next post") { open(it); true } },
+        )
+    }
 }
 
 // Children see movement first. A gallery, text selection or a scrolling action row
@@ -67,6 +87,7 @@ internal fun Modifier.readerSwipe(
             val polarity = sign(initial.x)
             tracker.addPosition(first.uptimeMillis, first.position)
             var lastMove = first.uptimeMillis
+            var peakTravel = abs(initial.x)
             var multi = first.id != down.id || currentEvent.changes.size > 1
             val threshold = (size.width * .24f).coerceIn(64.dp.toPx(), 124.dp.toPx())
             dragging = true
@@ -74,6 +95,7 @@ internal fun Modifier.readerSwipe(
                 val ended = horizontalDrag(first.id) { change ->
                     if (currentEvent.changes.size > 1 || change.id != down.id) multi = true
                     val delta = change.position - down.position
+                    peakTravel = maxOf(peakTravel, delta.x * polarity)
                     lastMove = change.uptimeMillis
                     tracker.addPosition(change.uptimeMillis, change.position)
                     offset = if (dismiss) polarity * (delta.x * polarity).coerceIn(0f, size.width.toFloat())
@@ -90,8 +112,8 @@ internal fun Modifier.readerSwipe(
                 val speed = if (up.uptimeMillis - lastMove >= 100L) 0f
                     else tracker.calculateVelocity().x * polarity
                 val travel = delta.x * polarity
-                if (speed > -350.dp.toPx() && travel > 1.5f * abs(delta.y) &&
-                    (travel >= threshold || (travel > 36.dp.toPx() && speed > 750.dp.toPx()))) {
+                if (commitReaderSwipe(travel, peakTravel, delta.y, speed, threshold,
+                        viewConfiguration.touchSlop, density)) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val back = polarity * direction > 0
                     if (!dismiss) action(back) else {

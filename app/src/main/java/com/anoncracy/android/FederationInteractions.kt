@@ -80,3 +80,10 @@ internal class RemoteBranches(private val parent: Map<Int, Int>) {
 
 internal fun remoteDraftKey(viewer: Int, base: String, parent: Int?) =
     "fed-reply-$viewer-$base-" + (parent?.let { "comment-$it" } ?: "post")
+
+// A remote discussion has one header followed by visible comments in preorder.
+// Keep nested slots for scroll offsets, but only roots can be jump targets.
+internal fun remoteThreadRoots(depths: Map<Int, Int>, hidden: Set<Int>): ThreadRoots =
+    ThreadRoots(depths.keys.filterNot { it in hidden }.map { id ->
+        id.takeIf { depths[it] == 0 }
+    }, federatedSlot = false)

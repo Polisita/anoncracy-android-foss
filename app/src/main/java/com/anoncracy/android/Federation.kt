@@ -1,6 +1,8 @@
 package com.anoncracy.android
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.rememberScrollState
@@ -50,7 +52,7 @@ private fun GuestVotes(score: Int?, target: VoteDestination) {
 
 internal data class FederationAccess(
     val enabled: Boolean, val viewer: Member?, val recheck: () -> Unit = {},
-    val ready: suspend () -> Boolean = { false }
+    val acceptFeedStatus: suspend (Boolean?) -> Unit = {}
 )
 private val LocalOpenRemote = compositionLocalOf<(Int) -> Unit> { {} }
 
@@ -87,73 +89,25 @@ internal fun FederationSession(api: PublicReader, member: Member?, content: @Com
             val result = try {
                 withTimeoutOrNull(5000) { api.call("federation/status").optBoolean("enabled") } == true
             } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
-            if (check === pending) enabled = result
+            if (check === pending && !pending.isCompleted) enabled = result
             pending.complete(result)
         } finally { pending.complete(false) }
     }
     val scope = rememberCoroutineScope()
     val writes = remember(scope) { FederationWrites(scope) }
     var opened by rememberSaveable(member?.id) { mutableStateOf<Int?>(null) }
-    CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck) { check.await() },
+    CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck) { flag ->
+        // Commit the gate before publishing rows so a slower status probe cannot reshuffle the feed.
+        if (flag == null) check.await()
+        else {
+            enabled = flag
+            check.complete(flag)
+        }
+    },
         LocalWrites provides writes, LocalOpenRemote provides { opened = it }) {
         content()
         if (enabled) opened?.let { RemoteDialog(api, it) { opened = null } }
     }
-}
-
-private fun JSONObject.readableRemote() = optInt("id") > 0 && !optBoolean("sensitive", true) &&
-    !optBoolean("is_deleted") && !optBoolean("deleted") && !optBoolean("held") &&
-    !optBoolean("is_filtered") && !optBoolean("removed_by_site")
-
-private fun JSONObject.safeRemote() = readableRemote() &&
-    optJSONObject("group")?.optBoolean("sensitive", true) == false && string("canonical_url").isNotBlank()
-
-internal data class FeedEntry<T>(val local: T?, val remote: JSONObject?)
-
-internal fun JSONObject.signal(remote: Boolean) = FeedSignal(optInt("score"), optInt("comment_count"),
-    string(if (remote) "published_at" else "created_at"))
-
-internal fun <T> interleave(local: List<T>, remote: List<JSONObject>, sort: String?, period: String = "all",
-                            signal: (T) -> FeedSignal): List<FeedEntry<T>> {
-    val rows = local.map { FeedEntry(it, null) }
-    if (remote.isEmpty()) return rows
-    val extra = remote.distinctBy { it.getInt("id") }.distinctBy { it.string("canonical_url") }
-    val nativeSignals = local.map(signal)
-    val remoteSignals = extra.map { it.signal(true) }
-    val others = extra.map { FeedEntry<T>(null, it) }
-    if (sort == "new") return ((rows + others).zip(nativeSignals + remoteSignals))
-        .sortedByDescending { it.second.date }.map { it.first }
-    return rankedOrder(nativeSignals, remoteSignals, sort ?: "hot", period, Instant.now())
-        .map { if (it < 0) others[-1 - it] else rows[it] }
-}
-
-internal data class FeedWindow(val visible: Int, val raw: Int, val last: String, val more: Boolean)
-
-// Fetch a single window without triggering a second, composition-driven loading
-// pass. New appends one time range. Ranked feeds reuse their first candidates.
-internal suspend fun remotePage(api: PublicReader, access: FederationAccess, surface: String, sort: String?,
-                                window: FeedWindow, before: String?, prior: List<JSONObject>,
-                                community: Int? = null): List<JSONObject> {
-    if (sort !in listOf("best", "hot", "top", "new") ||
-        surface !in listOf("home", "following", "popular", "community") ||
-        (surface == "community" && community == null) || !access.ready()) return emptyList()
-    val latest = sort == "new"
-    if (before != null && !latest) return prior
-    if (window.visible == 0 && (before != null || window.raw != 0 || window.more)) return prior
-    val limit = if (latest) featuredLimit(window.visible) else 12
-    val query = buildMap {
-        put("surface", surface)
-        put("limit", limit.toString())
-        community?.let { put("community_id", it.toString()) }
-        if (latest && window.more && window.last.isNotBlank()) put("since", window.last)
-        if (latest && !before.isNullOrBlank()) put("before", before)
-    }
-    val route = if (latest) "chronological" else "featured"
-    return try {
-        val page = withTimeoutOrNull(5000) { api.call("federation/$route", query) }
-        prior + page?.items().orEmpty().filter { it.safeRemote() }
-            .distinctBy { it.string("canonical_url") }.take(limit)
-    } catch (e: CancellationException) { throw e } catch (_: Exception) { prior }
 }
 
 private fun decodePreview(raw: String): android.graphics.Bitmap? {
@@ -244,9 +198,10 @@ private class RemoteDisclosure(obj: JSONObject) {
 
 @Composable
 private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment: Boolean = false,
-                          card: Boolean = false, gestures: Modifier = Modifier) {
+                          card: Boolean = false, gestures: Modifier = Modifier, titlePager: Modifier = Modifier) {
     val body = obj.string("content")
-    if (!comment && (!disclosure.coversTitle || !disclosure.hidden)) Text(obj.string("title"), if (card || disclosure.hidden) Modifier else gestures,
+    if (!comment && (!disclosure.coversTitle || !disclosure.hidden)) Text(obj.string("title"),
+        (if (card || disclosure.hidden) Modifier else gestures).then(titlePager),
         style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall)
     if (disclosure.hidden) {
         TextButton({ disclosure.hidden = false }) { Text("Reveal spoiler") }
@@ -279,10 +234,11 @@ internal fun RemoteDialog(api: PublicReader, id: Int, close: () -> Unit) {
 }
 
 @Composable
-internal fun RemotePane(api: PublicReader, id: Int, modifier: Modifier, close: () -> Unit, layout: (() -> Unit)?, focus: Int? = null) {
+internal fun RemotePane(api: PublicReader, id: Int, modifier: Modifier, close: () -> Unit, layout: (() -> Unit)?,
+                        focus: Int? = null, titlePager: Modifier = Modifier) {
     Column(modifier) {
         DiscussionHeader(close, chooseLayout = layout)
-        RemoteReplies(api, id, local = false, requestedFocus = focus)
+        RemoteReplies(api, id, local = false, requestedFocus = focus, titlePager = titlePager)
     }
 }
 
@@ -322,7 +278,7 @@ internal class EmbeddedReply(private val vault: Vault, viewer: Int, post: Int) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, reload: Int = 0,
-                           embedded: EmbeddedReply? = null, requestedFocus: Int? = null) {
+                           embedded: EmbeddedReply? = null, requestedFocus: Int? = null, titlePager: Modifier = Modifier) {
     if (!LocalFederation.current.enabled) return
     val base = if (local) "federation/local/posts/$id" else "federation/threads/$id"
     val focus = if (local) LocalVoteReturn.current?.takeIf { it.local && it.post == id }?.comment else requestedFocus
@@ -375,27 +331,55 @@ internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, re
     } else {
         val state = rememberLazyListState()
         val scope = rememberCoroutineScope()
-        val positions = comments.mapIndexed { i, c -> c.getInt("id") to i + 1 }.toMap()
+        val positions = remember(branches, hidden) {
+            comments.mapIndexed { i, c -> c.getInt("id") to i + 1 }.toMap()
+        }
+        val roots = remember(branches, hidden) { remoteThreadRoots(depths, hidden) }
+        var lastJump by remember(base, focus, data) { mutableStateOf<Int?>(null) }
+        var jumpTarget by remember(base, focus, data) { mutableStateOf<Int?>(null) }
+        LaunchedEffect(state, base, focus, data) {
+            state.interactionSource.interactions.collect { event ->
+                if (event is DragInteraction.Start) {
+                    lastJump = null
+                    jumpTarget = null
+                }
+            }
+        }
         LaunchedEffect(focus) {
             focus?.let { positions[it] }?.let { state.scrollToItem(it) }
         }
+        LaunchedEffect(jumpTarget, roots) {
+            val wanted = jumpTarget ?: return@LaunchedEffect
+            try {
+                roots.position(wanted)?.let { index ->
+                    state.animateScrollToItem(index)
+                    lastJump = wanted
+                }
+            } finally {
+                if (jumpTarget == wanted) jumpTarget = null
+            }
+        }
         PullToRefreshBox(isRefreshing = loading, onRefresh = { if (!loading) refresh++ }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = PaddingValues(bottom = 72.dp)) {
-                item { RemoteObject(api, data.getJSONObject("post"), base) { refresh++ } }
+                item { RemoteObject(api, data.getJSONObject("post"), base, titlePager = titlePager) { refresh++ } }
                 items(comments, key = { it.getInt("id") }) { item ->
                     val parent = item.optInt("parent_id")
-                    RemoteObject(api, item, base, collapseFor(item.getInt("id")), parents[parent], depth = depths[item.getInt("id")] ?: 0, jump = {
-                        positions[parent]?.let { index -> scope.launch { state.animateScrollToItem(index) } }
-                    }) { refresh++ }
+                    val itemId = item.getInt("id")
+                    // At the end of a short list several roots share a scroll offset.
+                    RemoteObject(api, item, base, collapseFor(itemId), parents[parent],
+                        depth = depths[itemId] ?: 0, jumped = lastJump == itemId, jump = {
+                            positions[parent]?.let { index ->
+                                jumpTarget = null
+                                lastJump = null
+                                scope.launch { state.animateScrollToItem(index) }
+                            }
+                        }) { refresh++ }
                 }
             }
-            val roots = comments.mapIndexedNotNull { index, item ->
-                (index + 1).takeIf { depths[item.getInt("id")] == 0 }
-            }
-            if (roots.isNotEmpty()) JumpControl(enabled = !loading) {
-                if (!state.isScrollInProgress) {
-                    val next = roots.firstOrNull { it > state.firstVisibleItemIndex } ?: 0
-                    scope.launch { state.animateScrollToItem(next) }
+            val next = roots.next(state.firstVisibleItemIndex, lastJump)
+            if (next != null || jumpTarget != null) {
+                JumpControl(enabled = !loading && jumpTarget == null) {
+                    if (!loading && jumpTarget == null && !state.isScrollInProgress) jumpTarget = next
                 }
             }
         }
@@ -406,7 +390,8 @@ internal fun RemoteReplies(api: PublicReader, id: Int, local: Boolean = true, re
 @Composable
 private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, collapse: RemoteCollapse? = null,
                          parent: JSONObject? = null, jump: (() -> Unit)? = null,
-                         depth: Int = 0, embedded: EmbeddedReply? = null, refresh: () -> Unit) {
+                         depth: Int = 0, embedded: EmbeddedReply? = null, jumped: Boolean = false,
+                         titlePager: Modifier = Modifier, refresh: () -> Unit) {
     val viewer = LocalFederation.current.viewer
     val id = obj.getInt("id")
     val comment = collapse != null
@@ -442,7 +427,8 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
     val nested = obj.optInt("parent_id") > 0 || obj.optInt("local_parent_id") > 0
     val level = depth.coerceIn(if (nested) 1 else 0, 4)
     val inset = if (base.startsWith("federation/local/")) 0.dp else 16.dp
-    Column(Modifier.fillMaxWidth().padding(horizontal = inset).discussionIndent(level).padding(top = 6.dp)) {
+    val marker = if (jumped) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .10f)) else Modifier
+    Column(marker.fillMaxWidth().padding(horizontal = inset).discussionIndent(level).padding(top = 6.dp)) {
         if (nested) {
             val name = parent?.optJSONObject("author")?.string("handle")
             val label = when {
@@ -478,7 +464,7 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
             },
         )
         if (collapse == null) RemoteHeading(obj)
-        else Column(gestures.heightIn(min = 36.dp), verticalArrangement = Arrangement.Center) {
+        else Column(gestures.heightIn(min = 36.dp).then(if (jumped) Modifier.semantics { selected = true } else Modifier), verticalArrangement = Arrangement.Center) {
             Text(obj.optJSONObject("author")?.string("handle").orEmpty(),
                 style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -491,7 +477,7 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
             return@Column
         }
         RemoteContent(obj, disclosure, comment = comment,
-            gestures = gestures.padding(vertical = 5.dp))
+            gestures = gestures.padding(vertical = 5.dp), titlePager = titlePager)
         if (!comment) {
             FederationCounts(obj)
             if (viewer.canVoteHere()) Text("Voting shares your fediverse address with the other server.",
