@@ -8,7 +8,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.clickable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.geometry.Offset
@@ -25,7 +24,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -256,8 +254,10 @@ private fun Reader(
     }
     // Back returns to the list (including nested lists) that opened this post.
     // Back to feed and a new feed selection deliberately drop the entire trail.
+    val playback = LocalYouTubePlayback.current
     fun navigate(destination: ReaderScreen?, keep: Int = stack.size) {
         if (screen != stack.lastOrNull()) return // discard a callback from a dismissed screen
+        playback.stop() // The feed can stay composed beside an open discussion.
         val retained = stack.take(keep).takeLast(if (destination == null) 16 else 15)
         stack.filterNot { it in retained }.forEach { screens.removeState(it.key) }
         val pushed = destination?.copy(key = (stack.lastOrNull()?.key ?: 0) + 1)
@@ -515,48 +515,38 @@ private fun Reader(
                             items(feed, key = { it.local?.id ?: "fed-" + it.remote!!.getInt("id") }) { entry ->
                                 val post = entry.local
                                 if (post == null) {
-                                    RemoteCard(entry.remote!!) { thread ->
+                                    RemoteCard(entry.remote!!, openCommunity = { show("community/" + it) }) { thread ->
                                         openFeedPost(FeedTarget(thread, remote = true))
                                     }
                                     return@items
                                 }
-                                Column(
-                                    Modifier.fillMaxWidth()
-                                        .clickable { openFeedPost(FeedTarget(post.id, remote = false)) }
-                                        .padding(16.dp)
-                                ) {
-                                    Text(
-                                        "a/" + post.community,
-                                        modifier =
-                                            Modifier.clickable {
-                                                show("community/" + post.community)
-                                            },
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                    AuthorLink(post.author, post.authorIsModerator) { show("profile/" + it) }
-                                    Text(post.title, style = MaterialTheme.typography.titleMedium)
-                                    if (post.sensitive) NsfwBadge()
-                                    SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
-                                        post.article?.let { Text(it.publisher, style = MaterialTheme.typography.labelMedium) }
-                                        ImagePreviews(api, post, previewOnly = true) { index ->
-                                            galleryReveal = post.id.takeIf { post.sensitive }
-                                            galleryPost = post.id
-                                            galleryPage = index
+                                FeedCard(
+                                    title = post.title,
+                                    open = { openFeedPost(FeedTarget(post.id, remote = false)) },
+                                    header = {
+                                        FeedHeader("a/" + post.community, post.author, post.createdAt,
+                                            moderator = post.authorIsModerator,
+                                            openCommunity = { show("community/" + post.community) },
+                                            openAuthor = { show("profile/" + it) })
+                                    },
+                                    body = {
+                                        if (post.sensitive) NsfwBadge()
+                                        SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
+                                            FeedBody(post.article?.publisher, post.body) {
+                                                ImagePreviews(api, post, previewOnly = true) { index ->
+                                                    galleryReveal = post.id.takeIf { post.sensitive }
+                                                    galleryPost = post.id
+                                                    galleryPage = index
+                                                }
+                                            }
                                         }
-                                        if (post.body.isNotBlank())
-                                            Text(post.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.readerActionScroll(),
-                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                                ) {
-                                    Voting("posts", post.id, post.vote, votes, member, signIn)
-                                    ReportAction(api, member, post, signIn, requestMark = { marking = it })
-                                    DiscussionShare(post)
-                                    Bookmark(api, votes, post.id, post.bookmarked, member, signIn)
-                                }
-                                HorizontalDivider()
+                                    },
+                                    replies = post.commentCount,
+                                    votes = { Voting("posts", post.id, post.vote, votes, member, signIn) },
+                                    share = { DiscussionShare(post) },
+                                    bookmark = { Bookmark(api, votes, post.id, post.bookmarked, member, signIn) },
+                                    more = { ReportAction(api, member, post, signIn, requestMark = { marking = it }) },
+                                )
                             }
                             item {
                                 when {

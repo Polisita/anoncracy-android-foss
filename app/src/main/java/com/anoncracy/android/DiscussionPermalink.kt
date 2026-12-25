@@ -30,3 +30,13 @@ internal fun discussionShareUrl(community: String, post: Int, title: String?, co
         else -> "$base/${postSlug(title)}"
     }
 }
+
+internal fun remoteShareUrl(id: Int, name: String, source: String, title: String?): String {
+    require(id > 0)
+    val community = name.lowercase()
+    val domain = source.lowercase()
+    val base = "https://anoncracy.com/fediverse"
+    if (title == null || !communityPattern.matches(community) || !Regex("[a-z0-9-]+(?:\\.[a-z0-9-]+)+").matches(domain))
+        return "$base/threads/$id"
+    return "$base/$community/$domain/comments/${id.toString(36)}/${postSlug(title)}"
+}

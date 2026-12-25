@@ -27,7 +27,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
-import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -40,28 +39,21 @@ internal val LocalVoteReturn = compositionLocalOf<VoteDestination?> { null }
 private fun JSONObject.sourceLabel(): String? =
     (opt("source_score") as? Number)?.let { "Source ${it.toInt()}" }
 
-@Composable
-private fun GuestVotes(score: Int?, target: VoteDestination) {
-    val login = LocalVoteLogin.current
-    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        TextButton({ login(target) }, Modifier.semantics { contentDescription = "Sign in to upvote" }) { Text("↑") }
-        if (score != null) Text("Score $score", style = MaterialTheme.typography.labelMedium)
-        TextButton({ login(target) }, Modifier.semantics { contentDescription = "Sign in to downvote" }) { Text("↓") }
-    }
-}
-
 internal data class FederationAccess(
     val enabled: Boolean, val viewer: Member?, val recheck: () -> Unit = {},
     val acceptFeedStatus: suspend (Boolean?) -> Unit = {}
 )
-private val LocalOpenRemote = compositionLocalOf<(Int) -> Unit> { {} }
+internal val LocalOpenRemote = compositionLocalOf<(Int) -> Unit> { {} }
 
 // Posting follows the account, not a recyclable LazyColumn cell. Navigating away
 // never drops the result or makes another copy of a pending reply sendable.
-private class FederationWrites(val scope: kotlinx.coroutines.CoroutineScope) {
+internal class FederationWrites(val scope: kotlinx.coroutines.CoroutineScope, val api: PublicReader, member: Member?) {
+    // Dedicated store prevents collisions between a local and remote post with the same ID.
+    val posts = VoteStore(api, member)
+    var votingDisclosed by mutableStateOf(false)
     val pending = mutableStateMapOf<String, Boolean>()
 }
-private val LocalWrites = staticCompositionLocalOf<FederationWrites> { error("Missing federation session") }
+internal val LocalWrites = staticCompositionLocalOf<FederationWrites> { error("Missing federation session") }
 internal val LocalFederation = compositionLocalOf { FederationAccess(false, null) }
 internal fun Member?.canVoteHere() = this != null && verifiedSession && emailVerified
 
@@ -94,7 +86,8 @@ internal fun FederationSession(api: PublicReader, member: Member?, content: @Com
         } finally { pending.complete(false) }
     }
     val scope = rememberCoroutineScope()
-    val writes = remember(scope) { FederationWrites(scope) }
+    val writes = remember(api, scope, member) { FederationWrites(scope, api, member) }
+    val playback = remember(api, member?.id, enabled) { YouTubePlayback() }
     var opened by rememberSaveable(member?.id) { mutableStateOf<Int?>(null) }
     CompositionLocalProvider(LocalFederation provides FederationAccess(enabled, member, recheck) { flag ->
         // Commit the gate before publishing rows so a slower status probe cannot reshuffle the feed.
@@ -104,7 +97,8 @@ internal fun FederationSession(api: PublicReader, member: Member?, content: @Com
             check.complete(flag)
         }
     },
-        LocalWrites provides writes, LocalOpenRemote provides { opened = it }) {
+        LocalWrites provides writes, LocalYouTubePlayback provides playback,
+        LocalOpenRemote provides { playback.stop(); opened = it }) {
         content()
         if (enabled) opened?.let { RemoteDialog(api, it) { opened = null } }
     }
@@ -123,105 +117,56 @@ private fun decodePreview(raw: String): android.graphics.Bitmap? {
 }
 
 @Composable
-private fun PeerLinks(post: JSONObject, detail: Boolean) {
-    if (!post.safeRemote()) return
-    val original = peerDestination(post.string("canonical_url"), true)
-    val article = peerDestination(post.string("url"))?.takeUnless { it.url == original?.url }
-    val target = article ?: original
-    val browser = androidx.compose.ui.platform.LocalUriHandler.current
-    var unavailable by remember(target) { mutableStateOf(false) }
-    fun launchLink(link: PeerDestination) {
-        try {
-            browser.openUri(link.url)
-            unavailable = false
-        } catch (_: IllegalArgumentException) {
-            unavailable = true
-        } catch (_: SecurityException) {
-            unavailable = true
-        }
+internal fun rememberScreenedStill(post: JSONObject): android.graphics.Bitmap? {
+    val raw = post.opt("preview_image") as? String ?: return null
+    if (!post.safeRemote()) return null
+    return key(raw) {
+        produceState<android.graphics.Bitmap?>(null) {
+            value = withContext(Dispatchers.Default) { decodePreview(raw) }
+        }.value
     }
-    FederationPreview(post, detail, target) { launchLink(it) }
-    for (link in listOfNotNull(article, original)) {
-        TextButton(onClick = { launchLink(link) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-            Text(link.label)
-        }
-    }
-    if (unavailable) Text("No browser available to open this link.")
 }
 
 @Composable
-private fun FederationPreview(post: JSONObject, detail: Boolean, target: PeerDestination?, open: (PeerDestination) -> Unit) {
-    val raw = post.opt("preview_image") as? String ?: return
-    if (!post.safeRemote()) return
-    key(raw) {
-        val preview by produceState<android.graphics.Bitmap?>(null) {
-            value = withContext(Dispatchers.Default) { decodePreview(raw) }
-        }
-        preview?.let {
-            val tap = if (target == null) Modifier else Modifier.clickable { open(target) }
-            Box(Modifier.fillMaxWidth().wrapContentWidth().heightIn(max = if (detail) 420.dp else 220.dp)
-                .aspectRatio(it.width.toFloat() / it.height).then(tap),
-                contentAlignment = androidx.compose.ui.Alignment.Center) {
-                Image(it.asImageBitmap(), target?.label?.plus(" preview") ?: "Fediverse image preview",
-                    Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                if (target?.video == true) {
-                    Surface(shape = androidx.compose.foundation.shape.CircleShape,
-                        color = androidx.compose.ui.graphics.Color.Black.copy(alpha = .72f)) {
-                        Text("▶", color = androidx.compose.ui.graphics.Color.White, modifier = Modifier.padding(14.dp))
-                    }
+internal fun FederationPreview(post: JSONObject, detail: Boolean, article: PeerDestination? = null, open: (() -> Unit)? = null) {
+    rememberScreenedStill(post)?.let {
+        val tap = if (open == null) Modifier else Modifier.clickable(onClick = open)
+        Box(Modifier.fillMaxWidth().wrapContentWidth().heightIn(max = if (detail) 420.dp else 220.dp)
+            .aspectRatio(it.width.toFloat() / it.height).then(tap),
+            contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Image(it.asImageBitmap(), article?.publisher?.plus(" preview") ?: "Fediverse image preview",
+                Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            if (article?.video == true) {
+                Surface(shape = androidx.compose.foundation.shape.CircleShape,
+                    color = androidx.compose.ui.graphics.Color.Black.copy(alpha = .72f)) {
+                    Text("▶", color = androidx.compose.ui.graphics.Color.White, modifier = Modifier.padding(14.dp))
                 }
             }
         }
     }
 }
 
-@Composable
-private fun FederationCounts(obj: JSONObject) {
-    val count = obj.optInt("comment_count", -1)
-    val score = obj.optInt("score")
-    val label = when {
-        count == 1 -> "Score $score  ·  1 reply"
-        count >= 0 -> "Score $score  ·  $count replies"
-        else -> "Score $score"
-    }
-    Text(listOfNotNull(label, obj.sourceLabel()).joinToString("  ·  "), style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
-}
-
 // Never mount spoiler text, alt text, media or link actions before reveal.
 // Keep separate reveal states for feed, discussion and each remote reply.
-private class RemoteDisclosure(obj: JSONObject) {
+internal class RemoteDisclosure(obj: JSONObject) {
     val coversTitle = needsRemoteReveal(obj.string("title")) || obj.optBoolean("is_spoiler") ||
         obj.optBoolean("spoiler") || obj.optBoolean("spoiler_by_mod") || obj.string("content_warning").isNotBlank()
     var hidden by mutableStateOf(coversTitle || needsRemoteReveal(obj.string("content")))
 }
 
 @Composable
-private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment: Boolean = false,
-                          card: Boolean = false, gestures: Modifier = Modifier, titlePager: Modifier = Modifier) {
+private fun RemoteContent(obj: JSONObject, disclosure: RemoteDisclosure, comment: Boolean,
+                          gestures: Modifier, titlePager: Modifier) {
     val body = obj.string("content")
     if (!comment && (!disclosure.coversTitle || !disclosure.hidden)) Text(obj.string("title"),
-        (if (card || disclosure.hidden) Modifier else gestures).then(titlePager),
-        style = if (card) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall)
+        (if (disclosure.hidden) Modifier else gestures).then(titlePager),
+        style = MaterialTheme.typography.headlineSmall)
     if (disclosure.hidden) {
         TextButton({ disclosure.hidden = false }) { Text("Reveal spoiler") }
         return
     }
-    if (!comment && !card) PeerLinks(obj, detail = true)
-    if (body.isNotBlank()) Text(body, gestures, maxLines = if (card) 3 else Int.MAX_VALUE)
-    if (!comment && card) PeerLinks(obj, detail = false)
-}
-
-@Composable
-internal fun RemoteCard(post: JSONObject, open: (Int) -> Unit = LocalOpenRemote.current) {
-    Column(Modifier.fillMaxWidth().clickable { open(post.getInt("id")) }.padding(16.dp)) {
-        RemoteHeading(post)
-        val disclosure = remember(post) { RemoteDisclosure(post) }
-        RemoteContent(post, disclosure, card = true)
-        FederationCounts(post)
-        if (!disclosure.hidden && LocalFederation.current.viewer == null) GuestVotes(null, VoteDestination(post.getInt("id"), null, false))
-    }
-    HorizontalDivider()
+    if (!comment) RemoteAttachment(obj)
+    if (body.isNotBlank()) Text(body, gestures)
 }
 
 @Composable
@@ -249,6 +194,9 @@ private fun RemoteHeading(obj: JSONObject) {
     val local = obj.string("local_community_name").takeIf { it.isNotBlank() }?.let { "a/$it" }
     Text(listOfNotNull(local ?: "Fediverse", group, author).joinToString(" · "),
         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+    val count = obj.optInt("comment_count", -1)
+    if (count >= 0) Text(if (count == 1) "1 reply" else "$count replies",
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (obj.optBoolean("is_own") && obj.string("delivery_state").isNotBlank())
         Text("Delivery: " + obj.string("delivery_state"), style = MaterialTheme.typography.bodySmall)
 }
@@ -407,18 +355,24 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
     }
     var failed by remember(draftKey) { mutableStateOf(false) }
     var userVote by remember(obj) { mutableIntStateOf(obj.optInt("user_vote")) }
-    val busy = writes.pending[draftKey] == true
+    val postPath = "$base/vote"
+    val currentVote = if (comment) Vote(obj.optInt("score"), userVote)
+        else writes.posts.results[postPath] ?: obj.vote()
+    val busy = writes.pending[draftKey] == true || (!comment && writes.posts.busy[postPath] == true)
     fun send(vote: Int, toggle: Boolean = true) {
-        if (writes.pending[draftKey] == true || viewer?.verifiedSession != true ||
-            (disclosure.hidden || !viewer.canVoteHere() || (!toggle && userVote == vote))) return
+        if (busy || viewer?.verifiedSession != true ||
+            (disclosure.hidden || !viewer.canVoteHere() || (!toggle && currentVote.direction == vote))) return
+        if (!comment) {
+            writes.scope.launch { writes.posts.cast(postPath, currentVote, vote, toggle) }
+            return
+        }
         writes.pending[draftKey] = true
         failed = false
         writes.scope.launch {
             try {
-                    val path = if (comment) "federation/comments/$id" else base
-                    val value = if (userVote == vote && toggle) 0 else vote
-                    api.call("$path/vote", body = JSONObject().put("value", value))
-                    userVote = value
+                val value = if (userVote == vote && toggle) 0 else vote
+                api.call("federation/comments/$id/vote", body = JSONObject().put("value", value))
+                userVote = value
                 refresh()
             } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
             finally { writes.pending.remove(draftKey) }
@@ -445,7 +399,7 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
             onClick = {}, onDoubleClick = {
                 if (!disclosure.hidden && !busy) {
                     if (viewer == null) login(target)
-                    else if (viewer.canVoteHere() && userVote != 1) send(1, toggle = false)
+                    else if (viewer.canVoteHere() && currentVote.direction != 1) send(1, toggle = false)
                 }
             }
         ) else commentGestures(
@@ -479,12 +433,11 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
         RemoteContent(obj, disclosure, comment = comment,
             gestures = gestures.padding(vertical = 5.dp), titlePager = titlePager)
         if (!comment) {
-            FederationCounts(obj)
             if (viewer.canVoteHere()) Text("Voting shares your fediverse address with the other server.",
                 style = MaterialTheme.typography.bodySmall)
         }
         else obj.sourceLabel()?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-        DiscussionActions {
+        val actions: @Composable RowScope.() -> Unit = {
             if (viewer == null || viewer.verifiedSession && (embedded == null || !disclosure.hidden)) {
                 TextButton({
                     if (viewer == null) login(target)
@@ -493,9 +446,23 @@ private fun RemoteObject(api: PublicReader, obj: JSONObject, base: String, colla
                 }, enabled = !busy) { Text("Reply") }
             }
             if (!disclosure.hidden && (viewer == null || viewer.canVoteHere())) {
-                DiscussionVotes(draftKey, Vote(obj.optInt("score"), userVote), !busy, false) { direction ->
+                DiscussionVotes(draftKey, currentVote, !busy, !comment && writes.posts.failures[postPath] == true) { direction ->
                     if (viewer == null) login(target) else send(direction)
                 }
+            }
+            if (!comment && !disclosure.hidden) {
+                RemoteShare(obj)
+                RemoteBookmark(obj)
+            }
+        }
+        if (comment || disclosure.hidden) {
+            DiscussionActions(content = actions)
+        } else {
+            // Pin the post menu at the end even when the other controls scroll.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).readerActionScroll(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, content = actions)
+                RemoteMore(obj, threadId = target.post)
             }
         }
         if (replying && viewer?.verifiedSession == true) {

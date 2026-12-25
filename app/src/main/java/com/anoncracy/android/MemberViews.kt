@@ -50,7 +50,13 @@ internal class VoteStore(val api: PublicReader, private val viewer: Member?) {
         try {
             val value = if (current == direction) 0 else direction
             val result = api.call(path, body = JSONObject().put("value", value))
-            results[path] = Vote(result.getInt("score"), result.getInt("user_vote"))
+            // Some peers acknowledge a vote without a score. Read it back from
+            // the Anoncracy thread rather than fabricating a new total.
+            val state = if (path.startsWith("federation/threads/") &&
+                (result.isNull("score") || result.isNull("user_vote"))) {
+                api.call(path.removeSuffix("/vote")).getJSONObject("post")
+            } else result
+            results[path] = Vote(state.getInt("score"), state.getInt("user_vote"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -125,12 +131,15 @@ internal fun DiscussionVotes(path: String, value: Vote, enabled: Boolean, failed
 }
 
 @Composable
-internal fun AuthorLink(name: String, moderator: Boolean, open: (String) -> Unit) {
+internal fun AuthorLink(name: String, moderator: Boolean, open: (String) -> Unit, compact: Boolean = false) {
     if (Regex("[A-Za-z0-9][A-Za-z0-9_-]{1,18}[A-Za-z0-9]").matches(name))
         Text(
             "u/$name",
             Modifier.clickable { open(name) }.padding(vertical = 6.dp)
                 .semantics { if (moderator) stateDescription = "Community moderator" },
+            style = if (compact) MaterialTheme.typography.labelMedium else LocalTextStyle.current,
+            maxLines = if (compact) 1 else Int.MAX_VALUE,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             fontWeight = if (moderator) androidx.compose.ui.text.font.FontWeight.SemiBold else null,
             color = when {
                 !moderator -> MaterialTheme.colorScheme.primary
@@ -296,8 +305,11 @@ internal fun Pages(
                         it.optInt("community_id") in favoriteCommunityIds
                     }
         val recheckFederation = LocalFederation.current.recheck
+        val saved = path == "feed" && query["saved"] == "true"
+        val remoteBookmarks = if (saved) LocalWrites.current.posts.bookmarks else null
         val feed = if (path == "feed") ordered.filter { entry ->
-            entry.local?.let(filter) ?: federation.enabled
+            entry.local?.let(filter) ?: (federation.enabled &&
+                remoteBookmarks?.get(entry.remote!!.getInt("id")) != false)
         } else visible.map { FeedEntry(it, null) }
         // A temporary loading row would clamp a restored list position to zero.
         if (loaded < depth) {
@@ -306,7 +318,8 @@ internal fun Pages(
         } else LazyColumn(state = position) {
             if (header != null) item { header() }
             items(feed, key = if (path == "feed") { entry -> entry.key { it.getInt("post_id") } } else null) {
-                if (it.local != null) row(it.local) else RemoteCard(it.remote!!)
+                if (it.local != null) row(it.local)
+                else RemoteCard(it.remote!!, compact = true, saved = saved)
                 HorizontalDivider()
             }
             item {

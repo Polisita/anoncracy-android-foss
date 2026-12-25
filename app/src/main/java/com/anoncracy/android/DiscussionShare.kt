@@ -42,12 +42,16 @@ internal data class DiscussionDestination(val post: Int?, val comment: Int?) {
 @Composable
 internal fun DiscussionShare(post: Post, comment: Int? = null) {
     if (post.id <= 0 || (comment != null && comment <= 0)) return
+    val title = if (post.protectShareTitle) null else post.title
+    ShareAction(discussionShareUrl(post.community, post.id, title, comment),
+        if (comment == null) "Share post" else "Share comment")
+}
+
+@Composable
+internal fun ShareAction(link: String, label: String = "Share post") {
     val context = LocalContext.current
-    val label = if (comment == null) "Share post" else "Share comment"
     IconButton(
         onClick = {
-            val title = if (post.protectShareTitle) null else post.title
-            val link = discussionShareUrl(post.community, post.id, title, comment)
             val send =
                 Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
             context.startActivity(Intent.createChooser(send, null))

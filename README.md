@@ -46,5 +46,9 @@ official releases. No endorsement of third-party builds is implied.
 The Android client uses Anoncracy's hosted API, including for Fediverse
 discussions. When discussion view counts are enabled, the app sends the IDs
 of visible local posts and comments to Anoncracy after one second in view.
-Fediverse previews are served by Anoncracy. Choosing View original opens the
-remote site. External servers may retain public replies and votes.
+Anoncracy serves Fediverse previews. Tapping a title opens its Anoncracy
+discussion. Tapping Play loads YouTube's privacy-enhanced player inline,
+which sends a request to YouTube. Scrolling the player out of view stops it.
+Choosing Watch on YouTube, an article in a discussion, or the original post
+from the discussion menu opens a browser tab in the app. External servers
+may retain public replies and votes.

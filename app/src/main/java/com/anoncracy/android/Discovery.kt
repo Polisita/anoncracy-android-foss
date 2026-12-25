@@ -29,32 +29,38 @@ internal fun Bookmark(
     val path = "posts/$id/bookmark"
     val scope = rememberCoroutineScope()
     var error by remember(id) { mutableStateOf(false) }
-    TextButton(
-        enabled = store.busy[path] != true,
-        onClick = {
-            if (member == null) signIn()
-            else
-                scope.launch {
-                    store.busy[path] = true
-                    try {
-                        api.call(
-                            path,
-                            body = JSONObject(),
-                            method = if (saved) "DELETE" else "POST",
-                        )
-                        store.bookmarks[id] = !saved
-                        error = false
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        error = true
-                    } finally {
-                        store.busy.remove(path)
-                    }
-                }
-        },
-    ) {
-        Text(if (error) "Retry bookmark" else if (saved) "Unsave" else "Save")
+    BookmarkButton(saved, store.busy[path] != true, error) {
+        if (member == null) signIn()
+        else scope.launch {
+            store.busy[path] = true
+            try {
+                api.call(path, body = JSONObject(), method = if (saved) "DELETE" else "POST")
+                store.bookmarks[id] = !saved
+                error = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = true
+            } finally {
+                store.busy.remove(path)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun BookmarkButton(saved: Boolean, enabled: Boolean, failed: Boolean, toggle: () -> Unit) {
+    IconButton(onClick = toggle, enabled = enabled) {
+        Icon(
+            androidx.compose.ui.res.painterResource(if (saved) R.drawable.ic_bookmarked else R.drawable.ic_bookmark),
+            contentDescription = if (failed) "Retry bookmark" else if (saved) "Unsave" else "Save",
+            modifier = Modifier.size(20.dp),
+            tint = when {
+                failed -> MaterialTheme.colorScheme.error
+                saved -> MaterialTheme.colorScheme.primary
+                else -> LocalContentColor.current
+            },
+        )
     }
 }
 
@@ -97,16 +103,12 @@ private fun FeedPreview(
     action: @Composable () -> Unit = {},
 ) {
     if (LocalFilters.current.hides(post)) return
-    Column(Modifier.fillMaxWidth().clickable { open(post.id) }.padding(12.dp)) {
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text(post.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            action()
-        }
+    CompactFeedCard(post.title, { open(post.id) }, action) {
         if (post.sensitive) NsfwBadge()
         SensitiveBody(api, post, post.sensitive, post.body, post.images.firstOrNull()?.preview) {
-            PostImages(api, post, previewOnly = true)
-            if (post.body.isNotBlank())
-                Text(post.body, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            FeedBody(post.article?.publisher, post.body) {
+                PostImages(api, post, previewOnly = true)
+            }
         }
     }
 }
